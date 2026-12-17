@@ -1,0 +1,135 @@
+using System.Diagnostics;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Net.Sockets;
+using System.Text.Json;
+
+namespace Tests;
+
+[Trait("Category", "Postgres")]
+public class HttpTests(TestDatabase db) : IClassFixture<TestDatabase>
+{
+    readonly string key = Guid.NewGuid().ToString("N");
+    readonly string otherKey = Guid.NewGuid().ToString("N");
+
+    async Task<string> RunServer(Func<HttpClient, Task> check)
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        listener.Stop();
+        var start = new ProcessStartInfo("dotnet", "Api.dll")
+        {
+            WorkingDirectory = AppContext.BaseDirectory,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false
+        };
+        start.Environment["ConnectionStrings__Postgres"] = db.Connection;
+        start.Environment["AccessKeys__northfork"] = key;
+        start.Environment["AccessKeys__other"] = otherKey;
+        start.Environment["PORT"] = port.ToString();
+        using var process = Process.Start(start)!;
+        var stdout = process.StandardOutput.ReadToEndAsync();
+        var stderr = process.StandardError.ReadToEndAsync();
+        try
+        {
+            using var client = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            while (!process.HasExited)
+            {
+                try
+                {
+                    using var ready = await client.GetAsync("/ready", timeout.Token);
+                    if (ready.IsSuccessStatusCode) break;
+                }
+                catch (HttpRequestException e) when (e.InnerException is SocketException { SocketErrorCode: SocketError.ConnectionRefused })
+                {
+                    // Kestrel is not listening yet.
+                }
+                await Task.Delay(100, timeout.Token);
+            }
+            Assert.False(process.HasExited);
+            Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/health")).StatusCode);
+            await check(client);
+        }
+        finally
+        {
+            if (!process.HasExited) process.Kill();
+            await process.WaitForExitAsync();
+        }
+        return await stdout + await stderr;
+    }
+
+    static async Task<string> Login(HttpClient client, string key)
+    {
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", key);
+        using var response = await client.PostAsync("/session", null);
+        response.EnsureSuccessStatusCode();
+        var token = (await response.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("token").GetString()!;
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        return token;
+    }
+
+    [Fact]
+    public async Task TenantBoundaryPrivacyAndOutcomeSurviveProcessRestart()
+    {
+        var page = JsonSerializer.Deserialize<JsonElement>(File.ReadAllText(
+            Path.Combine(AppContext.BaseDirectory, "Exports", "members_page_1.json")));
+        var manager = new { care_manager = page.GetProperty("data")[0].GetProperty("care_manager").GetString()! };
+        string token = "", id = "", name = "";
+        var at = DateTimeOffset.UtcNow.AddSeconds(-1);
+        var logs = await RunServer(async client =>
+        {
+            using var denied = await client.PostAsJsonAsync("/api/search", manager);
+            Assert.Equal(HttpStatusCode.Unauthorized, denied.StatusCode);
+            token = await Login(client, key);
+            using var list = await client.PostAsJsonAsync("/api/worklist", manager);
+            var rows = await list.Content.ReadFromJsonAsync<Golden[]>(Rules.Json);
+            Assert.NotEmpty(rows!);
+            Assert.All(rows!, row => Assert.Empty(row.Reasons));
+            var profile = rows![0].Profile;
+            id = profile.MbrId;
+            name = profile.LastName!;
+            var write = new Contact(id, at, "wrong_number", "phone");
+            using var invalid = await client.PostAsJsonAsync("/api/lookup", new { mbr_id = id, tenant_id = "other" });
+            Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
+            await Login(client, otherKey);
+            client.DefaultRequestHeaders.Add("X-Tenant-Id", "northfork");
+            using var hidden = await client.PostAsJsonAsync("/api/lookup", new { mbr_id = id });
+            Assert.Equal(HttpStatusCode.NotFound, hidden.StatusCode);
+            foreach (var path in new[] { "/api/search", "/api/worklist" })
+            {
+                using var empty = await client.PostAsJsonAsync(path, manager);
+                Assert.Empty((await empty.Content.ReadFromJsonAsync<JsonElement[]>())!);
+            }
+            using var blocked = await client.PostAsJsonAsync("/api/outcomes", write, Rules.Json);
+            Assert.Equal(HttpStatusCode.NotFound, blocked.StatusCode);
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+            for (var i = 0; i < 2; i++)
+            {
+                using var saved = await client.PostAsJsonAsync("/api/outcomes", write, Rules.Json);
+                Assert.Equal(HttpStatusCode.NoContent, saved.StatusCode);
+            }
+        });
+        logs += await RunServer(async client =>
+        {
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+            using var expired = await client.PostAsJsonAsync("/api/search", manager);
+            Assert.Equal(HttpStatusCode.Unauthorized, expired.StatusCode);
+            await Login(client, key);
+            using var result = await client.PostAsJsonAsync("/api/lookup", new { mbr_id = id });
+            Assert.True(result.Headers.CacheControl?.NoStore);
+            var member = (await result.Content.ReadFromJsonAsync<Golden>(Rules.Json))!;
+            Assert.Equal(Rules.Utc(at), member.Profile.LastContactAt);
+            Assert.Contains("wrong_number", member.Reasons);
+            using var list = await client.PostAsJsonAsync("/api/worklist", manager);
+            Assert.DoesNotContain((await list.Content.ReadFromJsonAsync<Golden[]>(Rules.Json))!, x => x.Profile.MbrId == id);
+        });
+        Assert.Equal(91, (await db.Counts("northfork"))[2]);
+        Assert.Contains("/api/outcomes", logs);
+        foreach (var field in new[] { id, name, manager.care_manager, key, token, "wrong_number", "open_gaps" })
+            Assert.False(logs.Contains(field, StringComparison.Ordinal));
+    }
+}
