@@ -158,6 +158,14 @@ public class HttpTests(TestDatabase db) : IClassFixture<TestDatabase>
             Assert.Contains("wrong_number", member.Reasons);
             using var list = await client.PostAsJsonAsync("/api/worklist", manager);
             Assert.DoesNotContain((await list.Content.ReadFromJsonAsync<Golden[]>(Rules.Json))!, x => x.Profile.MbrId == id);
+            client.DefaultRequestHeaders.Authorization = null;
+            var metrics = await client.GetStringAsync("/metrics");
+            Assert.Contains("northfork_import_success_total 1\n", metrics);
+            Assert.Contains("northfork_import_duplicate_rows_total 120\n", metrics);
+            Assert.Matches(@"northfork_http_requests_total [1-9]\d*", metrics);
+            Assert.Matches(@"northfork_http_request_duration_seconds_total [0-9.]+", metrics);
+            Assert.All(metrics.Split('\n', StringSplitOptions.RemoveEmptyEntries), line =>
+                Assert.Matches(@"^(# TYPE northfork_[a-z_]+ counter|northfork_[a-z_]+ [0-9.E+-]+)$", line));
         });
         Assert.Equal(91, (await db.Counts("northfork"))[2]);
         Assert.Contains("/api/outcomes", logs);

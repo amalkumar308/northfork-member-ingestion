@@ -150,6 +150,13 @@ public class PostgresTests(TestDatabase db) : IClassFixture<TestDatabase>
             Assert.Equal(before.LastContactAt, after.Profile.LastContactAt);
             Assert.Equal(before.LastContactOutcome, after.Profile.LastContactOutcome);
             Assert.Equal(new long[] { 112, 113, 90, 8, 1 }, await db.Counts("malformed"));
+            File.Delete(path);
+            await Assert.ThrowsAsync<InvalidDataException>(() => store.Import("malformed", dir.FullName));
+            var metrics = store.Metrics.Render();
+            Assert.Contains("northfork_import_success_total 3\n", metrics);
+            Assert.Contains("northfork_import_failure_total 1\n", metrics);
+            Assert.Contains("northfork_import_rejected_rows_total 2\n", metrics);
+            Assert.Contains("northfork_import_duplicate_rows_total 238\n", metrics);
         }
         finally
         {

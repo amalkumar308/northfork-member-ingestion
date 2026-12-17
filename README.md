@@ -62,6 +62,7 @@ $updated = Query-Northfork lookup @{mbr_id=$event.mbr_id}
 | Route | Contract |
 | --- | --- |
 | `GET /`, `/health`, `/ready` | Status links, liveness, and readiness (committed import, usable unique Northfork key and `SELECT 1`, otherwise generic 503). |
+| `GET /metrics` | Public Prometheus text. `Invoke-RestMethod "$base/metrics"` returns process-wide counters without labels, identities or payloads. |
 | `POST /session` | Bearer access key, no body. Returns `token` and `idle_minutes`. Use **the token**, not the key, as Bearer on `/api` calls. |
 | `POST /api/lookup` | JSON `mbr_id` (exact). Returns `profile` and exclusion `reasons`, including closed or suppressed members; 404 if absent. |
 | `POST /api/search` | JSON `care_manager` (trimmed, case-insensitive exact match). All assigned records, including exclusions. |
@@ -69,6 +70,8 @@ $updated = Query-Northfork lookup @{mbr_id=$event.mbr_id}
 | `POST /api/outcomes` | `mbr_id`, `at` (ISO 8601 UTC or offset, not future), `outcome` (`reached`, `no_answer`, `voicemail`, `wrong_number`), optional `channel` (`phone` or `unknown`). Logs history, never initiates contact. 204 even on replay, 404 if absent. |
 
 Invalid JSON or unsupported fields return 400. Missing or expired credentials return 401. A server-side session maps one unique key to one tenant, expires after **15 idle minutes**, and is lost on restart. Configure another `AccessKeys__<tenant>` for an empty tenant; only `northfork` is seeded. Caller-supplied tenant headers have no effect. All queries, joins and unique keys include the tenant. Isolation is enforced by the application, not PostgreSQL row-level security. The API emits JSON logs with route templates, status and error types only; never log request bodies, authorization headers or responses at the proxy.
+
+Metrics reset on process restart. Import success/failure counts startup batch attempts; duplicate and rejected row counters count observations only in committed batches. A full unchanged replay counts 120 duplicates (112 member events + 8 claims), not another 90 embedded contacts. An invalid contact counts as a rejection even when the profile is retained. HTTP counters include completed requests, 5xx errors and cumulative duration in seconds. Divide the change in duration by the change in request count for mean latency. Scrapes include prior requests, not themselves.
 
 ## Merge and outreach decisions
 

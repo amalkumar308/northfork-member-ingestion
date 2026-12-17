@@ -5,6 +5,7 @@ using static Rules;
 
 public sealed partial class Store(string connection, ICrosswalk crosswalk)
 {
+    public Metrics Metrics { get; } = new();
     string Key(string tenant, string id) => crosswalk.Resolve(tenant, "quillon", id);
 
     static NpgsqlCommand Command(NpgsqlConnection db, string sql, params object[] values)
@@ -22,6 +23,28 @@ public sealed partial class Store(string connection, ICrosswalk crosswalk)
 
     public async Task Import(string tenant, string directory, bool reverse = false)
     {
+        try
+        {
+            var (duplicates, rejected) = await ImportBatch(tenant, directory, reverse);
+            Metrics.Import(duplicates, rejected);
+        }
+        catch
+        {
+            Metrics.Failure();
+            throw;
+        }
+    }
+
+    async Task<(int Duplicates, int Rejected)> ImportBatch(string tenant, string directory, bool reverse)
+    {
+        int duplicates = 0, rejected = 0;
+        async Task Process(NpgsqlConnection db, JsonElement row, string feed)
+        {
+            var result = await InsertRow(db, tenant, row, feed);
+            if (result == RowResult.Duplicate) duplicates++;
+            if (result == RowResult.Rejected) rejected++;
+        }
+
         JsonElement Read(string file) => JsonSerializer.Deserialize<JsonElement>(
             File.ReadAllText(Path.Combine(directory, file)));
         var metadata = Read("metadata.json");
@@ -48,15 +71,16 @@ public sealed partial class Store(string connection, ICrosswalk crosswalk)
                 data.GetArrayLength() > size || (n < pages.Length && data.GetArrayLength() != size))
                 throw new InvalidDataException("Invalid page manifest");
             foreach (var row in data.EnumerateArray())
-                await InsertRow(db, tenant, row, "members");
+                await Process(db, row, "members");
         }
         foreach (var row in Read("recent_claims.json").GetProperty("data").EnumerateArray())
-            await InsertRow(db, tenant, row, "claims");
+            await Process(db, row, "claims");
         await Project(db, tenant);
         await tx.CommitAsync();
+        return (duplicates, rejected);
     }
 
-    async Task InsertRow(NpgsqlConnection db, string tenant, JsonElement row, string feed)
+    async Task<RowResult> InsertRow(NpgsqlConnection db, string tenant, JsonElement row, string feed)
     {
         try
         {
@@ -66,10 +90,10 @@ public sealed partial class Store(string connection, ICrosswalk crosswalk)
                 if (claim == null || string.IsNullOrWhiteSpace(claim.MbrId) ||
                     string.IsNullOrWhiteSpace(claim.Code) || claim.ServiceDate == default ||
                     claim.ReceivedDate < claim.ServiceDate) throw new JsonException();
-                if (claim.ReceivedDate <= AsOf)
-                    await Execute(db, "INSERT INTO claims VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING",
-                        tenant, Key(tenant, claim.MbrId), claim.Code, claim.ServiceDate);
-                return;
+                if (claim.ReceivedDate > AsOf) return RowResult.OutsideWindow;
+                var count = await Execute(db, "INSERT INTO claims VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING",
+                    tenant, Key(tenant, claim.MbrId), claim.Code, claim.ServiceDate);
+                return count == 0 ? RowResult.Duplicate : RowResult.Added;
             }
             var invalidTime = row.ValueKind == JsonValueKind.Object &&
                 row.TryGetProperty("last_contact_at", out var time) && time.ValueKind != JsonValueKind.Null &&
@@ -86,20 +110,25 @@ public sealed partial class Store(string connection, ICrosswalk crosswalk)
             if (m == null || string.IsNullOrWhiteSpace(m.MbrId)) throw new JsonException();
             var key = Key(tenant, m.MbrId);
             var fingerprint = Hash(m);
-            await Execute(db, "INSERT INTO member_events VALUES ($1,$2,$3,$4::jsonb) ON CONFLICT DO NOTHING",
+            var inserted = await Execute(db, "INSERT INTO member_events VALUES ($1,$2,$3,$4::jsonb) ON CONFLICT DO NOTHING",
                 tenant, key, fingerprint, JsonSerializer.Serialize(m, Json));
             // A broken contact pair must not discard a valid opt-out or enrollment update.
             if (invalidTime || (m.LastContactAt == null) != string.IsNullOrWhiteSpace(m.LastContactOutcome))
+            {
                 await Execute(db, """
                     INSERT INTO quarantine VALUES ($1,'contacts',$2,$3) ON CONFLICT DO NOTHING
                     """, tenant, Hash(row), invalidTime ? "invalid_timestamp" : "incomplete_pair");
+                return RowResult.Rejected;
+            }
             else if (m.LastContactAt is { } at)
                 await InsertContact(db, tenant, key, new(m.MbrId, at, m.LastContactOutcome!));
+            return inserted == 0 ? RowResult.Duplicate : RowResult.Added;
         }
         catch (JsonException)
         {
             await Execute(db, "INSERT INTO quarantine VALUES ($1,$2,$3,'invalid_row') ON CONFLICT DO NOTHING",
                 tenant, feed, Hash(row));
+            return RowResult.Rejected;
         }
     }
 

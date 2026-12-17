@@ -1,4 +1,5 @@
 using Npgsql;
+using System.Diagnostics;
 using System.Text.Json.Serialization;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -40,6 +41,7 @@ async Task Initialize()
 app.UseRouting();
 app.Use(async (context, next) =>
 {
+    var start = Stopwatch.GetTimestamp();
     context.Response.Headers.CacheControl = "no-store";
     try
     {
@@ -62,6 +64,7 @@ app.Use(async (context, next) =>
         if (context.Response.HasStarted) context.Abort();
         else context.Response.StatusCode = 500;
     }
+    store.Metrics.Request(context.Response.StatusCode, Stopwatch.GetElapsedTime(start));
     log.LogInformation("HTTP {Route} {Status}", (context.GetEndpoint() as RouteEndpoint)?.RoutePattern.RawText
         ?? "unmatched", context.Response.StatusCode);
 });
@@ -107,6 +110,7 @@ app.MapGet("/", () => Results.Content("""
     <a href="/ready">Readiness</a><p>Member access requires authentication.</p></main></html>
     """, "text/html"));
 app.MapGet("/health", () => Results.Ok(new { status = "healthy" }));
+app.MapGet("/metrics", () => Results.Text(store.Metrics.Render(), "text/plain; version=0.0.4; charset=utf-8"));
 app.MapGet("/ready", async (CancellationToken ct) =>
 {
     try
