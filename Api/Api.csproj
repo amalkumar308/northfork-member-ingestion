@@ -7,7 +7,7 @@
   <ItemGroup>
     <PackageReference Include="Npgsql" Version="10.0.2" />
     <PackageReference Include="Swashbuckle.AspNetCore" Version="10.3.1" />
-    <Content Update="Exports/*.json" CopyToOutputDirectory="PreserveNewest" />
+    <Content Update="Exports/**/*.json" CopyToOutputDirectory="PreserveNewest" />
     <EmbeddedResource Include="Schema.sql" />
   </ItemGroup>
 </Project>

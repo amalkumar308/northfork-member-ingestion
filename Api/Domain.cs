@@ -20,6 +20,11 @@ public record Member(string MbrId, string? FirstName, string? LastName, string? 
 public record Claim(string MbrId, string Code, DateOnly ServiceDate, DateOnly ReceivedDate);
 public record Contact(string MbrId, DateTimeOffset At, string Outcome, string? Channel = null);
 public record Golden(Member Profile, string[] Reasons);
+public record ProfileEvent(Member Profile, string Fingerprint, DateTimeOffset? RecordUpdatedAt = null,
+    DateTimeOffset? ConsentUpdatedAt = null)
+{
+    public bool IsV2 => RecordUpdatedAt.HasValue;
+}
 
 public static class Rules
 {
@@ -46,17 +51,28 @@ public static class Rules
         _ => null
     };
 
-    public static Member[] Ranked(IEnumerable<Member> events) =>
-        events.OrderByDescending(x => x.LastContactAt).ThenBy(x => Hash(x), StringComparer.Ordinal).ToArray();
+    public static ProfileEvent[] Ranked(IEnumerable<ProfileEvent> events) =>
+        events.OrderByDescending(x => x.IsV2)
+            .ThenByDescending(x => x.RecordUpdatedAt ?? x.Profile.LastContactAt)
+            .ThenBy(x => x.Fingerprint, StringComparer.Ordinal).ToArray();
 
     public static Golden Merge(IEnumerable<Member> events, IEnumerable<string> closed) =>
-        MergeRanked(Ranked(events), closed);
+        MergeRanked(Ranked(events.Select(x => new ProfileEvent(x, Hash(x)))), closed);
 
-    public static Golden MergeRanked(Member[] rows, IEnumerable<string> closed)
+    public static IEnumerable<ProfileEvent> ConsentHistory(IEnumerable<ProfileEvent> events) =>
+        events.Where(x => !x.IsV2 || x.Profile.OutreachOptOut != null)
+            .OrderByDescending(x => x.ConsentUpdatedAt)
+            .ThenBy(x => x.Fingerprint, StringComparer.Ordinal);
+
+    public static Golden MergeRanked(ProfileEvent[] ranked, IEnumerable<string> closed, bool rollback = false)
     {
-        var consent = rows.Select(x => OptOut(x.OutreachOptOut)).ToHashSet();
-        var deceased = rows.Any(x => Normalize(x.EnrollmentStatus) == "deceased");
+        var v2Only = ranked.All(x => x.IsV2);
+        var rows = ranked.Where(x => !rollback || v2Only || !x.IsV2).Select(x => x.Profile).ToArray();
+        var consent = ConsentHistory(ranked).Select(x => OptOut(x.Profile.OutreachOptOut)).ToHashSet();
+        if (consent.Count == 0) consent.Add(null);
+        var deceased = ranked.Any(x => Normalize(x.Profile.EnrollmentStatus) == "deceased");
         var reasons = new List<string>();
+        if (rollback && v2Only) reasons.Add("v2_only_rollback");
         if (deceased) reasons.Add("deceased");
         if (consent.Contains(true)) reasons.Add("opted_out");
         if (consent.Contains(null)) reasons.Add("unknown_consent");
@@ -72,6 +88,13 @@ public static class Rules
         var gaps = (rows.Select(x => x.OpenGaps).FirstOrDefault(x => x != null) ?? [])
             .Where(g => g is "BCS-E" or "EED").Except(closed).Order(StringComparer.Ordinal).ToArray();
         if (gaps.Length == 0) reasons.Add("no_open_gap");
+        if (rollback && !v2Only && ranked.Any(x => x.IsV2))
+        {
+            // Do not revive outreach to an invalid number or inactive enrollment on fallback.
+            var current = MergeRanked(ranked, closed);
+            foreach (var reason in current.Reasons)
+                if (!reasons.Contains(reason)) reasons.Add(reason);
+        }
         return new(rows[0] with
         {
             FirstName = First(x => x.FirstName), LastName = First(x => x.LastName),

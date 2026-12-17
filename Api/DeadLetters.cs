@@ -61,16 +61,19 @@ public sealed partial class Store
 
         if (original.ValueKind == JsonValueKind.Object)
         {
-            foreach (var field in new[] { "mbr_id", "outreach_opt_out", "enrollment_status" })
+            var fields = feed == "members_v2" ? new[] { "member_id", "consent", "enrollment" } :
+                new[] { "mbr_id", "outreach_opt_out", "enrollment_status" };
+            foreach (var field in fields)
             {
+                var identity = field is "member_id" or "mbr_id";
                 if (feed == "claims" && field != "mbr_id") continue;
                 if (!original.TryGetProperty(field, out var known) || known.ValueKind == JsonValueKind.Null)
                 {
-                    if (field != "mbr_id" && corrected.TryGetProperty(field, out var added) &&
+                    if (!identity && corrected.TryGetProperty(field, out var added) &&
                         added.ValueKind != JsonValueKind.Null) return null;
                     continue;
                 }
-                if (field == "mbr_id" && (known.ValueKind != JsonValueKind.String ||
+                if (identity && (known.ValueKind != JsonValueKind.String ||
                     string.IsNullOrWhiteSpace(known.GetString()))) continue;
                 if (!corrected.TryGetProperty(field, out var replacement) || !JsonElement.DeepEquals(known, replacement))
                     return null;

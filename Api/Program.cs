@@ -26,9 +26,12 @@ async Task Initialize()
     {
         try
         {
-            await store.Import("northfork", Path.Combine(AppContext.BaseDirectory, "Exports"));
+            var enableV2 = app.Configuration.GetValue("Ingestion:EnableV2", true);
+            var enableV1 = app.Configuration.GetValue("Ingestion:EnableV1", true);
+            await store.Import("northfork", Path.Combine(AppContext.BaseDirectory, "Exports"),
+                includeV2: enableV2, includeV1: enableV1);
             Volatile.Write(ref initialized, true);
-            log.LogInformation("Import committed");
+            log.LogInformation("Import committed; v1 enabled: {V1Enabled}; v2 enabled: {V2Enabled}", enableV1, enableV2);
             return;
         }
         catch (Exception e)

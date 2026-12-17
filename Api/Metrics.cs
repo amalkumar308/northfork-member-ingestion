@@ -4,12 +4,13 @@ public enum RowResult { Added, Duplicate, Rejected, OutsideWindow }
 
 public sealed class Metrics
 {
-    long succeeded, failed, duplicates, rejected, requests, errors, elapsedTicks;
+    long succeeded, failed, duplicates, rejected, v2, requests, errors, elapsedTicks;
 
-    public void Import(long duplicateRows, long rejectedRows)
+    public void Import(long duplicateRows, long rejectedRows, long v2Rows)
     {
         Interlocked.Add(ref duplicates, duplicateRows);
         Interlocked.Add(ref rejected, rejectedRows);
+        Interlocked.Add(ref v2, v2Rows);
         Interlocked.Increment(ref succeeded);
     }
 
@@ -31,6 +32,8 @@ public sealed class Metrics
         northfork_import_duplicate_rows_total {Interlocked.Read(ref duplicates)}
         # TYPE northfork_import_rejected_rows_total counter
         northfork_import_rejected_rows_total {Interlocked.Read(ref rejected)}
+        # TYPE northfork_import_v2_rows_total counter
+        northfork_import_v2_rows_total {Interlocked.Read(ref v2)}
         # TYPE northfork_http_requests_total counter
         northfork_http_requests_total {Interlocked.Read(ref requests)}
         # TYPE northfork_http_server_errors_total counter

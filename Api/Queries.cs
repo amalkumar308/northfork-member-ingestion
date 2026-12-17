@@ -34,7 +34,8 @@ public sealed partial class Store
         await db.OpenAsync();
         await using var cmd = Command(db, $"""
             SELECT m.profile,m.reasons,c.event_time,c.outcome
-            FROM members m LEFT JOIN LATERAL (
+            FROM active_versions a JOIN golden_versions m USING (tenant_id,generation)
+            LEFT JOIN LATERAL (
                 SELECT event_time,outcome FROM contacts
                 WHERE tenant_id=m.tenant_id AND member_key=m.member_key
                 ORDER BY event_time DESC,fingerprint LIMIT 1
@@ -63,7 +64,10 @@ public sealed partial class Store
         await using var db = new NpgsqlConnection(connection);
         await db.OpenAsync();
         await using var exists = Command(db,
-            "SELECT 1 FROM members WHERE tenant_id=$1 AND member_key=$2", tenant, key);
+            """
+            SELECT 1 FROM active_versions JOIN golden_versions USING (tenant_id,generation)
+            WHERE tenant_id=$1 AND member_key=$2
+            """, tenant, key);
         if (await exists.ExecuteScalarAsync() is not 1) return false;
         await InsertContact(db, tenant, key, contact, "api");
         return true;

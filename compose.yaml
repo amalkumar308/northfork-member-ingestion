@@ -21,6 +21,8 @@ services:
       ConnectionStrings__Postgres: "Host=db;Database=postgres;Username=postgres;Password=${POSTGRES_PASSWORD}"
       AccessKeys__northfork: ${NORTHFORK_KEY:?Set a unique random access key}
       OperatorKeys__northfork: ${OperatorKeys__northfork:-}
+      Ingestion__EnableV2: ${Ingestion__EnableV2:-true}
+      Ingestion__EnableV1: ${Ingestion__EnableV1:-true}
     ports:
       - "127.0.0.1:8080:8080"
 volumes:

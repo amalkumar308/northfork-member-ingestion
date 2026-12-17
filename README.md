@@ -2,7 +2,29 @@
 
 [Live status](https://northfork-member-ingestion-production.up.railway.app/) | [Swagger](https://northfork-member-ingestion-production.up.railway.app/swagger) | [Health](https://northfork-member-ingestion-production.up.railway.app/health) | [Readiness](https://northfork-member-ingestion-production.up.railway.app/ready)
 
-ASP.NET Core 10 + PostgreSQL 17. The app imports the seven **synthetic** Quillon exports in `Api/Exports` on startup. No upstream account, network fetch or manual seed command is needed. A fresh database yields **112 members, 90 contacts, 8 claims and 51 eligible members** across six managers. The status page is public; member data is not.
+ASP.NET Core 10 + PostgreSQL 17. The app imports the seven original **synthetic** exports and the partial Quillon v2 page on startup. No upstream account, network fetch or manual seed command is needed. A fresh mixed database yields **114 members, 93 contacts, 8 claims and 51 eligible members** across six managers. The status page is public; member data is not.
+
+## Stage 3: overlapping exports
+
+`Ingestion__EnableV1` and `Ingestion__EnableV2` both default to `true`. No new secret or database reset is required. `GET /metrics` reports `northfork_import_v2_rows_total 6` after the supplied page commits, including replays. Existing HTTP request and response shapes stay v1-compatible. For example, send the v2 `member_id` as `mbr_id` in the lookup body.
+
+**After v1 retirement:** set `Ingestion__EnableV1=false` and keep `Ingestion__EnableV2=true`. Only `Exports/V2/members_v2_page_*.json` is required. The separate claims file is processed if present; stored claim evidence and prior v1 events remain in force. A new empty database cannot reconstruct absent members from the six-row delta. Both feeds disabled is invalid and fails readiness. Rollback below assumes v1 is still enabled during overlap.
+
+| Local fixture check | Visible | Contacts | Claims | Eligible |
+| --- | ---: | ---: | ---: | ---: |
+| Original v1 | 112 | 90 | 8 | 51 |
+| Dual feed, then unchanged replay | 114 | 93 | 8 | 51 |
+| Rollback after overlap | 114 | 93 | 8 | 49 |
+| Reactivation, then v2-only on retained data | 114 | 93 | 8 | 51 |
+
+The published-process rehearsal also included one extra API outcome, retained across every switch. The mixed projection has 16 opt-outs (one conflict), 23 unknown consents, three deceased, two pending, six invalid phones and four without open gaps. These overlap: 64 pass profile checks, then 13 of the 23 latest wrong-number outcomes remove otherwise eligible members. No supplied row was quarantined.
+
+- [Vendor mapping](Api/Exports/V2/v2_field_mapping.md): `member_id` and `mbr_id` share one tenant-scoped Quillon identity. The adapter validates schema `2.0`, consecutive local page numbers, a consistent snapshot and a nonrepeating cursor chain ending in explicit null. A terminal cursor ends this export, **not** the population. Absence never deletes. Six distinct rows overlap four existing identities and add two. Three rows have contact events. Of the four overlaps, one changes manager; two have no v2 outreach and one has older outreach.
+- **Profile:** v2 wins field by field, including the Dec 10 same-day update. No fake v1 update time. Multiple v2 rows sort by `record_updated_at`, then lowest stable hash. Missing/null fields fall back to the next known value, including v1. An explicit empty gap array means none open; an empty phone is unusable, not permission to reuse an older number. Keep the existing claims cutoff, ranking and exclusions. Search and worklists use the newly projected manager and risk immediately after activation.
+- **Safety:** order consent evidence by `consent.outreach.updated_at`, separately from profile updates. An opt-out or deceased status in either feed is sticky regardless of age. Missing/null v2 consent falls back to prior evidence; no evidence or an unrecognized status blocks outreach. `active` does not erase an opt-out. Contact history uses `last_outreach.at`, v1 `last_contact_at` and logged outcome times, never the profile clock. The audit distinguishes the winning profile from the latest consent evidence.
+- **Publication:** retain v1 events, v2 envelopes, claims and contact history. Copy the pre-upgrade golden data once. Under the import lock, build the complete per-tenant shadow in `golden_versions`, keyed by a deterministic content hash. Check its size and atomically switch `active_versions` in the same transaction as audit entries and a compatibility mirror for running Stage 2 processes. Each lookup/list joins the active generation and latest contacts in one SQL snapshot. Readers see the previous or new result, not a half-written list. A failed batch leaves the previous generation committed. Keep the old instance serving until `/ready` succeeds on the replacement; avoid the 06:00 Central read window. Sessions remain process-local: reauthenticate after replacement.
+
+**Rollback during overlap:** set `Ingestion__EnableV2=false` and redeploy this build against the same database. With Compose, set `$env:Ingestion__EnableV2='false'` and run `docker compose up -d --force-recreate api`. Check `/ready` and zero v2 rows processed by that process. This stops new v2 file reads and builds a separate safe generation from retained v1 evidence. It does not blindly restore stale consent. Previously ingested v2 exclusions, deceased status, all claims and contact outcomes survive. V2-only members remain in lookup and assigned search but get `v2_only_rollback` and cannot appear on a worklist. A fresh database with v2 disabled gives the original 112-member baseline. Set the switch back to `true` and redeploy to reactivate. Do not downgrade the binary, truncate tables or restore an old database. Old generations are retained without automatic pruning. Rollback depends on retained v1 evidence; this is a local-export cutover, not a live connector.
 
 ## Verify locally in one command
 
@@ -93,7 +115,7 @@ $updated = Query-Northfork lookup @{mbr_id=$event.mbr_id}
 
 Invalid JSON or unsupported fields return 400. Missing or expired credentials return 401. A server-side session maps one unique key to one tenant, expires after **15 idle minutes**, and is lost on restart. Configure another `AccessKeys__<tenant>` for an empty tenant; only `northfork` is seeded. Caller-supplied tenant headers have no effect. All queries, joins and unique keys include the tenant. Isolation is enforced by the application, not PostgreSQL row-level security. The API emits JSON logs with route templates, status and error types only; never log request bodies, authorization headers or responses at the proxy.
 
-Metrics reset on process restart. Import success/failure counts startup batch attempts; duplicate and rejected row counters count observations only in committed batches. A full unchanged replay counts 120 duplicates (112 member events + 8 claims), not another 90 embedded contacts. An invalid contact counts as a rejection even when the profile is retained. HTTP counters include completed requests, 5xx errors and cumulative duration in seconds. Divide the change in duration by the change in request count for mean latency. Scrapes include prior requests, not themselves.
+Metrics reset on process restart. Import success/failure counts startup batch attempts; duplicate and rejected row counters count observations only in committed batches. A full unchanged replay counts 126 duplicates (112 v1 events + 6 v2 events + 8 claims), not another 93 embedded contacts. An invalid contact counts as a rejection even when the profile is retained. HTTP counters include completed requests, 5xx errors and cumulative duration in seconds. Divide the change in duration by the change in request count for mean latency. Scrapes include prior requests, not themselves.
 
 ## Restricted operations
 
@@ -125,10 +147,12 @@ For `contacts`, send only the two contact fields; the server takes the rest from
 
 Schema changes run at startup under the import lock. Use the existing volume and schema owner; do not reset the database. The original rejected JSON is retained in the restricted database table even after resolution. No automatic purge, external dead-letter broker, individual operator identity, or database-level tenant policy is provided. Treat the database and backups as sensitive. The API never exposes the original row. The operator routes require the distinct operator key, not a normal reviewer key.
 
+For `members_v2` tickets, submit the corrected full v2 source row. The server protects a known `member_id` and the original nested consent and enrollment blocks. Repairing a ticket reprojects under the active database mode, not the mode of a possibly older client.
+
 ## Merge and outreach decisions
 
 - `metadata.json` supplies the supported version and page size. Validate a complete numbered page set and snapshot before commit. PostgreSQL serializes imports with a transaction advisory lock. An invalid file or manifest rolls back the batch; readiness stays false while startup retries every 10 seconds. Rows that fail deserialization or required-key checks go to the tenant's dead-letter table. An incomplete contact pair or malformed `last_contact_at` quarantines only the contact. An invalid timestamp makes the profile undated: sticky safety flags still apply, without inventing an event or replacing a valid dated contact.
-- `ICrosswalk` is a stub: tenant + source + exact `mbr_id`, with claims sharing the Quillon namespace. No Medicare or practice MRN mapping is inferred. Distinct source events use SHA-256 over typed JSON. Rebuild from retained events, taking each non-null field from the newest `last_contact_at` first, undated last, lowest ordinal hash on ties. An empty gap array clears gaps. Absence from a later file does not delete members.
+- `ICrosswalk` is a stub: tenant + source + exact `mbr_id`, with claims sharing the Quillon namespace. No Medicare or practice MRN mapping is inferred. Distinct source events use SHA-256 over typed JSON. Within v1 only, take each non-null field from the newest `last_contact_at` first, undated last, lowest ordinal hash on ties. An empty gap array clears gaps. Absence from a later file does not delete members.
 - Contact history is separate from demographics. Deduplicate by tenant, member, UTC instant at PostgreSQL microsecond precision, normalized channel (missing = `unknown`) and normalized outcome. Latest time wins. At that instant only channel and outcome vary, so both ingestion and API writes use the lowest SHA-256 of normalized `channel:outcome` as the tie-breaker. Startup corrects legacy fingerprints in-place without deleting events. Different channels are distinct. Suppression reasons come from the persisted profile and latest contact; original events retain the evidence.
 - Require active enrollment, explicit permission, usable phone, no latest `wrong_number` and at least one remaining BCS-E or EED gap. Deceased and opt-out are sticky across history; conflicting or unknown consent blocks outreach. A newer non-`wrong_number` outcome clears only the wrong-number exclusion. No messaging is sent.
 - Snapshot **Dec 10, 2026**; claims cutoff **Dec 16, 2026**. Only claims received by cutoff with service dates Dec 11-16 inclusive close the matching member's matching measure. Use service date, never arrival, to evaluate closure. Exact `BCS-E` and `EED` stand in for adjudicated evidence; the feed has neither adjudication status nor HEDIS value sets. This is not clinical validation.
@@ -136,7 +160,7 @@ Schema changes run at startup under the import lock. Use the existing volume and
 
 ## What the exports showed
 
-Counts are from the unmodified fixtures. Exclusions overlap.
+These are the original v1-only findings. Exclusions overlap. Mixed-mode totals are above; the same eligible count does not mean the same membership.
 
 | Detection | Finding and agent impact |
 | --- | --- |

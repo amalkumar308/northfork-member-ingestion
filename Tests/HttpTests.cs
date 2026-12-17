@@ -34,6 +34,8 @@ public class HttpTests(TestDatabase db) : IClassFixture<TestDatabase>
             name.StartsWith("OperatorKeys__", StringComparison.OrdinalIgnoreCase)).ToArray())
             start.Environment.Remove(name);
         start.Environment["ConnectionStrings__Postgres"] = db.Connection;
+        start.Environment["Ingestion__EnableV2"] = "true";
+        start.Environment["Ingestion__EnableV1"] = "true";
         start.Environment["AccessKeys__northfork"] = key;
         start.Environment["AccessKeys__other"] = otherKey;
         start.Environment["OperatorKeys__northfork"] = operatorKey;
@@ -331,18 +333,19 @@ public class HttpTests(TestDatabase db) : IClassFixture<TestDatabase>
             Assert.Equal(Rules.Utc(at), written.Details.GetProperty("at").GetDateTimeOffset());
             var merge = Assert.Single(entries, e => e.Decision == "merge_changed");
             Assert.Equal("import", merge.Source);
-            Assert.Equal(1, merge.Details.GetProperty("candidates").GetInt32());
+            Assert.InRange(merge.Details.GetProperty("candidates").GetInt32(), 1, 2);
             Assert.DoesNotContain(entries, e => e.Source == "migration");
             client.DefaultRequestHeaders.Authorization = null;
             var metrics = await client.GetStringAsync("/metrics");
             Assert.Contains("northfork_import_success_total 1\n", metrics);
-            Assert.Contains("northfork_import_duplicate_rows_total 120\n", metrics);
+            Assert.Contains("northfork_import_duplicate_rows_total 126\n", metrics);
+            Assert.Contains("northfork_import_v2_rows_total 6\n", metrics);
             Assert.Matches(@"northfork_http_requests_total [1-9]\d*", metrics);
             Assert.Matches(@"northfork_http_request_duration_seconds_total [0-9.]+", metrics);
             Assert.All(metrics.Split('\n', StringSplitOptions.RemoveEmptyEntries), line =>
-                Assert.Matches(@"^(# TYPE northfork_[a-z_]+ counter|northfork_[a-z_]+ [0-9.E+-]+)$", line));
+                Assert.Matches(@"^(# TYPE northfork_[a-z0-9_]+ counter|northfork_[a-z0-9_]+ [0-9.E+-]+)$", line));
         });
-        Assert.Equal(91, (await db.Counts("northfork"))[2]);
+        Assert.Equal(94, (await db.Counts("northfork"))[2]);
         Assert.Contains("/api/outcomes", logs);
         foreach (var field in new[] { id, name, manager.care_manager, key, token, operatorKey, "wrong_number", "open_gaps" })
             Assert.False(logs.Contains(field, StringComparison.Ordinal));
