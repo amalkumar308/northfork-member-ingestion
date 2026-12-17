@@ -2,6 +2,17 @@
 
 [Live status](https://northfork-member-ingestion-production.up.railway.app/) | [Swagger](https://northfork-member-ingestion-production.up.railway.app/swagger) | [Health](https://northfork-member-ingestion-production.up.railway.app/health) | [Readiness](https://northfork-member-ingestion-production.up.railway.app/ready)
 
+## Assessment stages
+
+The same live URL now runs **Stage 3**. The Stage 2 links point to the original submission commit.
+
+| Stage | Scope | Tests | Review |
+| --- | --- | ---: | --- |
+| Stage 2 | Original ingestion, golden records and outreach APIs | 24 | [Code](https://github.com/amalkumar308/northfork-member-ingestion/tree/3d5496b8ca35cac9b8a119afbebaf3d531391f63) · [Original README](https://github.com/amalkumar308/northfork-member-ingestion/blob/3d5496b8ca35cac9b8a119afbebaf3d531391f63/README.md) |
+| Stage 3 | Quillon v2 overlap, atomic activation and rollback | 38 | [Code](https://github.com/amalkumar308/northfork-member-ingestion/tree/bd9f29314da7fdb0d25e656c6ded78d8d9f1dc3e) · [Stage 3 notes](#stage-3-overlapping-exports) |
+
+[Compare Stage 2 with Stage 3](https://github.com/amalkumar308/northfork-member-ingestion/compare/3d5496b8ca35cac9b8a119afbebaf3d531391f63...bd9f29314da7fdb0d25e656c6ded78d8d9f1dc3e)
+
 ASP.NET Core 10 + PostgreSQL 17. The app imports the seven original **synthetic** exports and the partial Quillon v2 page on startup. No upstream account, network fetch or manual seed command is needed. A fresh mixed database yields **114 members, 93 contacts, 8 claims and 51 eligible members** across six managers. The status page is public; member data is not.
 
 ## Stage 3: overlapping exports
