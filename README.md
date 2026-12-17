@@ -1,0 +1,116 @@
+# Northfork member service
+
+[Live status](https://northfork-member-ingestion-production.up.railway.app/) | [Health](https://northfork-member-ingestion-production.up.railway.app/health) | [Readiness](https://northfork-member-ingestion-production.up.railway.app/ready)
+
+ASP.NET Core 10 + PostgreSQL 17. The app imports the seven **synthetic** Quillon exports in `Api/Exports` on startup. No upstream account, network fetch or manual seed command is needed. A fresh database yields **112 members, 90 contacts, 8 claims and 51 eligible members** across six managers. The status page is public; member data is not.
+
+## Run locally
+
+From the repository root with Docker Compose v2 and PowerShell:
+
+```powershell
+# Generate once. Keep these values private and reuse the database password with the same volume.
+$env:POSTGRES_PASSWORD = [guid]::NewGuid().ToString('N')
+$env:NORTHFORK_KEY = [guid]::NewGuid().ToString('N')
+docker compose up --build -d
+$base = 'http://127.0.0.1:8080'
+Invoke-RestMethod "$base/health"
+Invoke-RestMethod "$base/ready"
+```
+
+Wait for `/ready` to return 200 before sending requests. `docker compose restart api` replays the files. `docker compose down` keeps the database volume. Do not regenerate the password for an existing volume. The Compose ports bind to loopback only.
+
+Alternatively, with the .NET 10 SDK, start only PostgreSQL and run the app directly:
+
+```powershell
+# Set the same two environment variables as above.
+docker compose up -d --wait db
+$env:ConnectionStrings__Postgres = "Host=127.0.0.1;Port=55432;Database=postgres;Username=postgres;Password=$env:POSTGRES_PASSWORD"
+$env:AccessKeys__northfork = $env:NORTHFORK_KEY
+dotnet run --project Api
+```
+
+**Hosted deployment:** build the root `Dockerfile`, provision persistent PostgreSQL and set `ConnectionStrings__Postgres` to an Npgsql connection string (not a URL). On Railway, with a service named `Postgres`, use `Host=${{Postgres.PGHOST}};Port=${{Postgres.PGPORT}};Database=${{Postgres.PGDATABASE}};Username=${{Postgres.PGUSER}};Password=${{Postgres.PGPASSWORD}}`. Set `AccessKeys__northfork` to a unique random secret of at least 32 characters. Use HTTPS. The app listens on all interfaces at `PORT` (default 8080). Use `/ready` as the deployment probe.
+
+## Reviewer walkthrough
+
+Run from the repo root after local setup, or set `$base` to the hosted HTTPS origin and supply the privately shared key in `$env:NORTHFORK_KEY`. The script reads synthetic inputs locally and prints only counts. No member identifier goes in a URL.
+
+```powershell
+$login = Invoke-RestMethod -Method Post -Uri "$base/session" -Headers @{Authorization="Bearer $env:NORTHFORK_KEY"}
+function Query-Northfork($route, $body) {
+    Invoke-RestMethod -Method Post -Uri "$base/api/$route" -ContentType 'application/json' `
+        -Headers @{Authorization="Bearer $($login.token)"} -Body ($body | ConvertTo-Json)
+}
+$sample = (Get-Content -Raw Api\Exports\members_page_1.json | ConvertFrom-Json).data[0]
+$record = Query-Northfork lookup @{mbr_id=$sample.mbr_id}
+$team = @{care_manager=$sample.care_manager}
+$matches = Query-Northfork search $team
+$queue = Query-Northfork worklist $team
+"Assigned: $($matches.Count); eligible: $($queue.Count)"
+```
+
+Optional write on a **local** instance. Both calls return 204; reusing the same timestamp records one event. Restart the API, log in again and repeat lookup to see the persisted latest outcome.
+
+```powershell
+$event = @{mbr_id=$queue[0].profile.mbr_id; at=[DateTimeOffset]::UtcNow.ToString('o'); outcome='reached'; channel='phone'}
+Query-Northfork outcomes $event
+Query-Northfork outcomes $event
+$updated = Query-Northfork lookup @{mbr_id=$event.mbr_id}
+```
+
+| Route | Contract |
+| --- | --- |
+| `GET /`, `/health`, `/ready` | Status links, liveness, and readiness (committed import plus `SELECT 1`, otherwise 503). |
+| `POST /session` | Bearer access key, no body. Returns `token` and `idle_minutes`. Use **the token**, not the key, as Bearer on `/api` calls. |
+| `POST /api/lookup` | JSON `mbr_id` (exact). Returns `profile` and exclusion `reasons`, including closed or suppressed members; 404 if absent. |
+| `POST /api/search` | JSON `care_manager` (trimmed, case-insensitive exact match). All assigned records, including exclusions. |
+| `POST /api/worklist` | Same input. Eligible records only, in priority order. Both list routes return arrays; no matches gives `[]`. |
+| `POST /api/outcomes` | `mbr_id`, `at` (ISO 8601 UTC or offset, not future), `outcome` (`reached`, `no_answer`, `voicemail`, `wrong_number`), optional `channel` (`phone` or `unknown`). Logs history, never initiates contact. 204 even on replay, 404 if absent. |
+
+Invalid JSON or unsupported fields return 400. Missing or expired credentials return 401. A server-side session maps one unique key to one tenant, expires after **15 idle minutes**, and is lost on restart. Configure another `AccessKeys__<tenant>` for an empty tenant; only `northfork` is seeded. Caller-supplied tenant headers have no effect. All queries, joins and unique keys include the tenant. Isolation is enforced by the application, not PostgreSQL row-level security. The API emits JSON logs with route templates, status and error types only; never log request bodies, authorization headers or responses at the proxy.
+
+## Merge and outreach decisions
+
+- `metadata.json` supplies the supported version and page size. Validate a complete numbered page set and snapshot before commit. PostgreSQL serializes imports with a transaction advisory lock. An invalid batch rolls back; readiness stays false while startup retries every 10 seconds. Bad individual JSON rows that fail deserialization or required-key/contact checks leave only a tenant-scoped fingerprint and reason in a restricted table with no API.
+- `ICrosswalk` is a stub: tenant + source + exact `mbr_id`, with claims sharing the Quillon namespace. No Medicare or practice MRN mapping is inferred. Distinct source events use SHA-256 over typed JSON. Rebuild from retained events, taking each non-null field from the newest `last_contact_at` first, undated last, lowest ordinal hash on ties. An empty gap array clears gaps. Absence from a later file does not delete members.
+- Contact history is separate from demographics. Deduplicate by tenant, member, UTC instant at PostgreSQL microsecond precision, normalized channel (missing = `unknown`) and normalized outcome. Latest time, then lowest fingerprint, determines the displayed contact, including after writes and replay. Different channels are distinct. Suppression reasons come from the persisted profile and latest contact; original events retain the evidence.
+- Require active enrollment, explicit permission, usable phone, no latest `wrong_number` and at least one remaining BCS-E or EED gap. Deceased and opt-out are sticky across history; conflicting or unknown consent blocks outreach. A newer non-`wrong_number` outcome clears only the wrong-number exclusion. No messaging is sent.
+- Snapshot **Dec 10, 2026**; claims cutoff **Dec 16, 2026**. Only claims received by cutoff with service dates Dec 11-16 inclusive close the matching member's matching measure. Use service date, never arrival, to evaluate closure. Exact `BCS-E` and `EED` stand in for adjudicated evidence; the feed has neither adjudication status nor HEDIS value sets. This is not clinical validation.
+- Metadata gives no ordering or risk direction. Assume tier 4 is highest, then prefer more remaining gaps, never contacted then oldest contact, then ordinal member ID. This puts risk first and favors neglected outreach within a tier and gap count.
+
+## What the exports showed
+
+Counts are from the unmodified fixtures. Exclusions overlap.
+
+| Detection | Finding and agent impact |
+| --- | --- |
+| Count rows, distinct keys and paired contact fields | 112 distinct IDs; 22 missing both time and outcome. No invented contacts. Tests inject duplicates and conflicting updates. |
+| Group trimmed consent and enrollment values | 15 opt-outs (`Y`, `yes`, `TRUE`, `1`), 23 blanks, 3 deceased and 2 pending. Only `N`, `no`, `0`, `false` (case-insensitive) clear the consent check. Blank does not mean permission. |
+| Strip phone punctuation, check ten digits, area/exchange leading digits and repeated placeholders | Five unusable numbers. Shared numbers are not identity keys. 23 latest outcomes are `wrong_number`; 13 otherwise eligible records are removed, reducing 64 to 51. |
+| Compare gap sets with linked claim codes and both dates | 61 EED-only, 34 BCS-E-only, 17 both. Three EED claims and one BCS-E claim close four members' last gaps. Four unrelated claims do not close them. Agents can still look up all four closed members. |
+
+## Tests
+
+With .NET 10 SDK and the Compose database running, use a disposable test database with schema creation privileges. Each integration fixture creates and drops its own random schema.
+
+```powershell
+$env:TEST_POSTGRES = "Host=127.0.0.1;Port=55432;Database=postgres;Username=postgres;Password=$env:POSTGRES_PASSWORD"
+dotnet test Tests
+# Without PostgreSQL:
+dotnet test Tests --filter 'Category!=Postgres'
+```
+
+The suite covers concurrent and reversed imports, ties, nulls, suppression, priority, quarantine, claim boundaries, tenant isolation, idle expiry, log privacy and a real API process restart.
+
+## Architecture note: 5M records per tenant
+
+Replace the startup scan with a connector that stores encrypted immutable batches and enqueues references, not patient details. Respect the upstream 10 requests/second limit and `Retry-After`. Partition a durable queue by tenant and member hash. Bound prefetch, worker concurrency and pool size; pause fetching when queue age or database latency rises. Per-tenant quotas keep a large backfill from starving other tenants.
+
+Use at-least-once delivery. Bulk-load staging tables with `COPY`, deduplicate by source event and contact keys, and update only affected profiles in the same transaction. Acknowledge after commit. Retry transient errors with capped exponential backoff and jitter. Send poison records to restricted dead letters for audited replay. Recheck sticky suppression on the primary before outreach.
+
+Partition PostgreSQL by tenant and member hash. Index tenant/member lookup and maintain an eligible projection indexed by tenant, manager and priority tuple for cursor pagination. Replace process-local sessions with shared expiring sessions. PostgreSQL gives atomic updates and enforceable uniqueness but pays for indexes, WAL, vacuum and write contention. Replicas can lag; horizontal writes require explicit sharding and operational complexity. Load-test skew, replay throughput and lookup p95 before claiming a latency target.
+
+## Cut list
+
+No live connector, full identity resolution, clinical code sets, consent reversal workflow, outbound messaging, scheduling, worklist UI, metrics dashboard, full audit timeline, distributed sessions, external identity provider, database role separation or scale benchmark. This is a synthetic-data prototype, not a production PHI environment.
