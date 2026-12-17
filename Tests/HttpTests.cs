@@ -14,6 +14,7 @@ public class HttpTests(TestDatabase db) : IClassFixture<TestDatabase>
     readonly string otherKey = Guid.NewGuid().ToString("N");
     readonly string operatorKey = Guid.NewGuid().ToString("N");
     readonly string otherOperator = Guid.NewGuid().ToString("N");
+    readonly string repairOperator = Guid.NewGuid().ToString("N");
 
     async Task<string> RunServer(Func<HttpClient, Task> check, string? invalidKeyCase = null)
     {
@@ -33,6 +34,7 @@ public class HttpTests(TestDatabase db) : IClassFixture<TestDatabase>
         start.Environment["AccessKeys__other"] = otherKey;
         start.Environment["OperatorKeys__northfork"] = operatorKey;
         start.Environment["OperatorKeys__other"] = otherOperator;
+        start.Environment["OperatorKeys__repairs"] = repairOperator;
         if (invalidKeyCase == "missing") start.Environment.Remove("AccessKeys__northfork");
         if (invalidKeyCase == "short") start.Environment["AccessKeys__northfork"] = key[..31];
         if (invalidKeyCase == "duplicate") start.Environment["AccessKeys__duplicate"] = key;
@@ -106,6 +108,89 @@ public class HttpTests(TestDatabase db) : IClassFixture<TestDatabase>
         var token = (await response.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("token").GetString()!;
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
         return token;
+    }
+
+    [Fact]
+    public async Task OperatorReplayIsTenantBoundAtomicAndDoesNotReopenOnStartup()
+    {
+        var dir = Directory.CreateTempSubdirectory();
+        const string id = "synthetic-repair-test";
+        try
+        {
+            void Write(string file, object value) => File.WriteAllText(Path.Combine(dir.FullName, file),
+                JsonSerializer.Serialize(value, Rules.Json));
+            Write("metadata.json", new { api_version = "v1", pagination = new { page_size = 2 } });
+            var row = new
+            {
+                mbr_id = id, enrollment_status = "deceased", outreach_opt_out = "Y",
+                last_contact_at = "invalid-date", last_contact_outcome = "no_answer",
+                care_manager = "synthetic-team", open_gaps = new[] { "EED" }
+            };
+            Write("members_page_1.json", new { page = 1, total_pages = 1, page_size = 2,
+                snapshot_date = Rules.Snapshot, data = new[] { row } });
+            Write("recent_claims.json", new { data = new[] { new { mbr_id = id, code = "EED", service_date = "bad" } } });
+            await db.Store.Import("repairs", dir.FullName);
+            var logs = await RunServer(async client =>
+            {
+                const string endpoint = "/ops/dead-letters";
+                const string replay = endpoint + "/replay";
+                async Task<DeadLetter[]> Pending() =>
+                    (await client.GetFromJsonAsync<DeadLetter[]>(endpoint, Rules.Json))!;
+                async Task<HttpStatusCode> Submit(Guid ticket, object corrected)
+                {
+                    using var response = await client.PostAsJsonAsync(replay, new { ticket, corrected }, Rules.Json);
+                    return response.StatusCode;
+                }
+                Assert.Equal(HttpStatusCode.Unauthorized, (await client.GetAsync(endpoint)).StatusCode);
+                await Login(client, key);
+                Assert.Equal(HttpStatusCode.Unauthorized, (await client.GetAsync(endpoint)).StatusCode);
+                await Login(client, repairOperator);
+                var pending = await Pending();
+                Assert.Equal(2, pending.Length);
+                var ticket = Assert.Single(pending, t => t.Feed == "contacts");
+                Assert.Equal("invalid_timestamp", ticket.Reason);
+                Assert.Equal("members_page_1.json:data[0]", ticket.SourcePosition);
+                Assert.Equal(1, ticket.Attempts);
+                var corrected = new { last_contact_at = "2026-12-11T12:00:00Z", last_contact_outcome = "no_answer" };
+                await Login(client, otherOperator);
+                Assert.Empty(await Pending());
+                Assert.Equal(HttpStatusCode.NotFound, await Submit(ticket.Ticket, corrected));
+                await Login(client, repairOperator);
+                Assert.Equal(HttpStatusCode.UnprocessableEntity, await Submit(ticket.Ticket, new { tenant_id = "other" }));
+                Assert.Equal(HttpStatusCode.UnprocessableEntity, await Submit(ticket.Ticket,
+                    corrected with { last_contact_at = "still-invalid" }));
+                var retry = Assert.Single(await Pending(), t => t.Feed == "contacts");
+                Assert.Equal(3, retry.Attempts);
+                Assert.NotNull(retry.LastAttempt);
+                Assert.Equal(new long[] { 1, 1, 0, 0, 2 }, await db.Counts("repairs"));
+                var results = await Task.WhenAll(Submit(ticket.Ticket, corrected), Submit(ticket.Ticket, corrected));
+                Assert.Contains(HttpStatusCode.NoContent, results);
+                Assert.Contains(HttpStatusCode.NotFound, results);
+                var claim = Assert.Single(await Pending());
+                var fixedClaim = new Claim(id, "EED", Rules.AsOf, Rules.AsOf);
+                Assert.Equal(HttpStatusCode.UnprocessableEntity, await Submit(claim.Ticket, fixedClaim with { MbrId = "other" }));
+                Assert.Equal(HttpStatusCode.NoContent, await Submit(claim.Ticket, fixedClaim));
+                Assert.Empty(await Pending());
+            });
+            Assert.False(logs.Contains(id) || logs.Contains("invalid-date") || logs.Contains(repairOperator));
+            await db.Store.Import("repairs", dir.FullName);
+            Assert.Empty(await db.Store.Pending("repairs"));
+            var member = Assert.Single(await db.Store.Lookup("repairs", id));
+            Assert.Contains("opted_out", member.Reasons);
+            Assert.Contains("deceased", member.Reasons);
+            Assert.Contains("no_open_gap", member.Reasons);
+            Assert.Equal("no_answer", member.Profile.LastContactOutcome);
+            var history = await db.Store.Audit("repairs", id);
+            Assert.Single(history, x => x.Decision == "contact_written" && x.Source == "replay");
+            Assert.Single(history, x => x.Decision == "merge_changed" && x.Source == "replay");
+            Assert.Single(history, x => x.Decision == "merge_unchanged" && x.Source == "replay");
+            Assert.Equal(new long[] { 1, 2, 1, 1, 2 }, await db.Counts("repairs"));
+        }
+        finally
+        {
+            foreach (var file in dir.GetFiles("*.json")) file.Delete();
+            dir.Delete();
+        }
     }
 
     [Fact]

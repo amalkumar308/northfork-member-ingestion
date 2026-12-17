@@ -80,6 +80,15 @@ app.MapPost("/session", (HttpRequest request) =>
         ? Results.Ok(new { token, idle_minutes = 15 }) : Results.Unauthorized());
 
 var ops = app.MapGroup("/ops").WithMetadata(new RequiresSession(true));
+ops.MapGet("/dead-letters", async (Caller caller) => Results.Ok(await store.Pending(caller.Tenant)));
+ops.MapPost("/dead-letters/replay", async (Caller caller, Correction body) =>
+    await store.Replay(caller.Tenant, body) switch
+    {
+        ReplayResult.Resolved => Results.NoContent(),
+        ReplayResult.Missing => Results.NotFound(),
+        ReplayResult.Unavailable => Results.Conflict(),
+        _ => Results.UnprocessableEntity()
+    });
 ops.MapPost("/audit", async (Caller caller, LookupRequest body) =>
     string.IsNullOrWhiteSpace(body.MbrId) ? Results.BadRequest() :
         Results.Ok(await store.Audit(caller.Tenant, body.MbrId)));

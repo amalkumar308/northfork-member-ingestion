@@ -38,6 +38,15 @@ CREATE TABLE IF NOT EXISTS quarantine (
     PRIMARY KEY (tenant_id, feed, fingerprint)
 );
 REVOKE ALL ON quarantine FROM PUBLIC;
+ALTER TABLE quarantine
+    ADD COLUMN IF NOT EXISTS ticket uuid NOT NULL DEFAULT gen_random_uuid(),
+    ADD COLUMN IF NOT EXISTS first_seen timestamptz NOT NULL DEFAULT clock_timestamp(),
+    ADD COLUMN IF NOT EXISTS attempts integer NOT NULL DEFAULT 1,
+    ADD COLUMN IF NOT EXISTS last_attempt timestamptz,
+    ADD COLUMN IF NOT EXISTS resolved_at timestamptz,
+    ADD COLUMN IF NOT EXISTS source_position text,
+    ADD COLUMN IF NOT EXISTS original text;
+CREATE UNIQUE INDEX IF NOT EXISTS quarantine_ticket ON quarantine (tenant_id, ticket);
 CREATE TABLE IF NOT EXISTS members (
     tenant_id text NOT NULL,
     member_key text NOT NULL,

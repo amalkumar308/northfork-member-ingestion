@@ -39,9 +39,9 @@ public sealed partial class Store(string connection, ICrosswalk crosswalk)
     {
         int duplicates = 0, rejected = 0;
         var changes = new HashSet<string>();
-        async Task Process(NpgsqlConnection db, JsonElement row, string feed)
+        async Task Process(NpgsqlConnection db, JsonElement row, string feed, string position)
         {
-            var result = await InsertRow(db, tenant, row, feed, changes, "import");
+            var result = await InsertRow(db, tenant, row, feed, changes, "import", position);
             if (result == RowResult.Duplicate) duplicates++;
             if (result == RowResult.Rejected) rejected++;
         }
@@ -71,18 +71,20 @@ public sealed partial class Store(string connection, ICrosswalk crosswalk)
                 page.GetProperty("snapshot_date").Deserialize<DateOnly>() != Snapshot ||
                 data.GetArrayLength() > size || (n < pages.Length && data.GetArrayLength() != size))
                 throw new InvalidDataException("Invalid page manifest");
+            var index = 0;
             foreach (var row in data.EnumerateArray())
-                await Process(db, row, "members");
+                await Process(db, row, "members", $"members_page_{n}.json:data[{index++}]");
         }
+        var claimIndex = 0;
         foreach (var row in Read("recent_claims.json").GetProperty("data").EnumerateArray())
-            await Process(db, row, "claims");
+            await Process(db, row, "claims", $"recent_claims.json:data[{claimIndex++}]");
         await Project(db, tenant, changes, "import");
         await tx.CommitAsync();
         return (duplicates, rejected);
     }
 
     async Task<RowResult> InsertRow(NpgsqlConnection db, string tenant, JsonElement row, string feed,
-        HashSet<string> changes, string source)
+        HashSet<string> changes, string source, string position)
     {
         try
         {
@@ -120,9 +122,7 @@ public sealed partial class Store(string connection, ICrosswalk crosswalk)
             // A broken contact pair must not discard a valid opt-out or enrollment update.
             if (invalidTime || (m.LastContactAt == null) != string.IsNullOrWhiteSpace(m.LastContactOutcome))
             {
-                await Execute(db, """
-                    INSERT INTO quarantine VALUES ($1,'contacts',$2,$3) ON CONFLICT DO NOTHING
-                    """, tenant, Hash(row), invalidTime ? "invalid_timestamp" : "incomplete_pair");
+                await Reject(db, tenant, row, "contacts", invalidTime ? "invalid_timestamp" : "incomplete_pair", position);
                 return RowResult.Rejected;
             }
             else if (m.LastContactAt is { } at)
@@ -131,8 +131,7 @@ public sealed partial class Store(string connection, ICrosswalk crosswalk)
         }
         catch (JsonException)
         {
-            await Execute(db, "INSERT INTO quarantine VALUES ($1,$2,$3,'invalid_row') ON CONFLICT DO NOTHING",
-                tenant, feed, Hash(row));
+            await Reject(db, tenant, row, feed, "invalid_row", position);
             return RowResult.Rejected;
         }
     }

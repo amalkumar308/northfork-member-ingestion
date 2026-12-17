@@ -47,6 +47,62 @@ public class PostgresTests(TestDatabase db) : IClassFixture<TestDatabase>
     static readonly string Exports = Path.Combine(AppContext.BaseDirectory, "Exports");
 
     [Fact]
+    public async Task MemberReplayCannotChangeIdentityOrRemoveOriginalExclusions()
+    {
+        var dir = Directory.CreateTempSubdirectory();
+        try
+        {
+            void Write(string name, object value) => File.WriteAllText(Path.Combine(dir.FullName, name),
+                JsonSerializer.Serialize(value, Rules.Json));
+            Write("metadata.json", new { api_version = "v1", pagination = new { page_size = 1 } });
+            var bad = new { mbr_id = "repair", enrollment_status = "deceased", outreach_opt_out = "Y", risk_tier = "bad" };
+            Write("members_page_1.json", new { page = 1, total_pages = 1, page_size = 1,
+                snapshot_date = Rules.Snapshot, data = new[] { bad } });
+            Write("recent_claims.json", new { data = Array.Empty<Claim>() });
+            var store = db.Store;
+            await store.Import("corrections", dir.FullName);
+            var ticket = Assert.Single(await store.Pending("corrections"));
+            var fixedRow = new { bad.mbr_id, bad.enrollment_status, bad.outreach_opt_out, risk_tier = 3 };
+            Task<ReplayResult> Submit(object row) => store.Replay("corrections",
+                new(ticket.Ticket, JsonSerializer.SerializeToElement(row, Rules.Json)));
+            Assert.Equal(ReplayResult.Invalid, await Submit(fixedRow with { outreach_opt_out = "no" }));
+            Assert.Equal(ReplayResult.Invalid, await Submit(fixedRow with { enrollment_status = "active" }));
+            Assert.Equal(ReplayResult.Invalid, await Submit(fixedRow with { mbr_id = "different" }));
+            Assert.Equal(ReplayResult.Resolved, await Submit(fixedRow));
+            var result = Assert.Single(await db.Store.Lookup("corrections", bad.mbr_id));
+            Assert.Contains("deceased", result.Reasons);
+            Assert.Contains("opted_out", result.Reasons);
+            Assert.Single(await db.Store.Audit("corrections", bad.mbr_id));
+            Assert.Empty(await db.Store.Pending("corrections"));
+        }
+        finally
+        {
+            foreach (var file in dir.GetFiles("*.json")) file.Delete();
+            dir.Delete();
+        }
+    }
+
+    [Fact]
+    public async Task AuditFailureRollsBackTheOutcome()
+    {
+        var store = db.Store;
+        await store.Import("atomic", Exports);
+        var page = JsonNode.Parse(File.ReadAllText(Path.Combine(Exports, "members_page_1.json")))!;
+        var id = page["data"]![0]!["mbr_id"]!.GetValue<string>();
+        await using var conn = new NpgsqlConnection(db.Connection);
+        await conn.OpenAsync();
+        await using var constraint = new NpgsqlCommand("""
+            ALTER TABLE history ADD CONSTRAINT simulated_failure CHECK (tenant_id <> 'atomic' OR source <> 'api')
+            """, conn);
+        await constraint.ExecuteNonQueryAsync();
+        var failure = await Assert.ThrowsAsync<PostgresException>(() =>
+            store.Record("atomic", new Contact(id, DateTimeOffset.UtcNow, "voicemail")));
+        Assert.Equal(PostgresErrorCodes.CheckViolation, failure.SqlState);
+        Assert.Equal(90, (await db.Counts("atomic"))[2]);
+        Assert.DoesNotContain(await store.Audit("atomic", id), x => x.Source == "api");
+    }
+
+    [Fact]
     public async Task EqualTimeContactsConvergeAcrossSourcesAndRepairLegacyHashes()
     {
         var store = db.Store;

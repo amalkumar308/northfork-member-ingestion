@@ -12,6 +12,8 @@ From the repository root with Docker Compose v2 and PowerShell:
 # Generate once. Keep these values private and reuse the database password with the same volume.
 $env:POSTGRES_PASSWORD = [guid]::NewGuid().ToString('N')
 $env:NORTHFORK_KEY = [guid]::NewGuid().ToString('N')
+# Optional: enable operator-only audit and dead-letter access.
+$env:OperatorKeys__northfork = [guid]::NewGuid().ToString('N')
 docker compose up --build -d
 $base = 'http://127.0.0.1:8080'
 Invoke-RestMethod "$base/health"
@@ -82,13 +84,30 @@ Set `OperatorKeys__northfork` to a **different** random key (same format as `Acc
 $operator = Invoke-RestMethod -Method Post -Uri "$base/session" -Headers @{Authorization="Bearer $env:OperatorKeys__northfork"}
 $headers = @{Authorization="Bearer $($operator.token)"}
 $history = Invoke-RestMethod -Method Post -Uri "$base/ops/audit" -Headers $headers -ContentType 'application/json' -Body (@{mbr_id=$sample.mbr_id} | ConvertTo-Json)
+$pending = Invoke-RestMethod -Uri "$base/ops/dead-letters" -Headers $headers
 ```
 
 `POST /ops/audit` returns up to 100 newest entries for one member, or `[]`. Each new contact logs source, write time, event time, channel and outcome in the same SQL statement. Each changed profile or new input affecting a known member logs a merge decision in the import transaction: winning event hash/time, candidate count, matched claims, remaining gaps and profile exclusions. `merge_unchanged` means a new input did not change the projection. Exact replay adds no entries. On upgrade, existing profiles and contacts get `migration` baselines with observation time, not invented historical authors or write times. Provenance identifies the path, not an individual.
 
+### Correct a rejected row
+
+`GET /ops/dead-letters` returns unresolved tickets for the operator's tenant only: UUID, feed, reason, zero-based source position, first observation, attempt count, last correction attempt and `can_replay`. It never returns the rejected payload. The supplied files produce **zero pending tickets**. Review the indicated row in the original export privately; do not paste it into logs or a URL. The following is a **local example** for a contact ticket, using a verified correction in place of the example values:
+
+```powershell
+$ticket = $pending | Where-Object { $_.feed -eq 'contacts' -and $_.can_replay } | Select-Object -First 1
+if ($ticket) {
+    $body = @{ticket=$ticket.ticket; corrected=@{last_contact_at='2026-12-11T12:00:00Z'; last_contact_outcome='no_answer'}}
+    Invoke-RestMethod -Method Post -Uri "$base/ops/dead-letters/replay" -Headers $headers -ContentType 'application/json' -Body ($body | ConvertTo-Json -Depth 6)
+}
+```
+
+For `contacts`, send only the two contact fields; the server takes the rest from the original. For `members` or `claims`, `corrected` is the full corrected source row. Do not supply `tenant_id`, redirect a known ID or change original consent/enrollment. Replays use the same validation, event deduplication and merge rules, not an overwrite. PostgreSQL commits resolution, new data and any audit entries together. A failed validation returns 422, retains only the attempt and leaves the ticket open. A successful replay returns 204; resolved, unknown and other-tenant tickets return 404. Attempts start at one; identical startup rejects neither increment attempts nor reopen resolved tickets. Legacy fingerprint-only tickets have migration-time first observation and return 409 until the original row is seen again. Unrepairable protected fields require upstream review.
+
+Schema changes run at startup under the import lock. Use the existing volume and schema owner; do not reset the database. The original rejected JSON is retained in the restricted database table even after resolution. No automatic purge, external dead-letter broker, individual operator identity, or database-level tenant policy is provided. Treat the database and backups as sensitive. The API never exposes the original row. The operator routes require the distinct operator key, not a normal reviewer key.
+
 ## Merge and outreach decisions
 
-- `metadata.json` supplies the supported version and page size. Validate a complete numbered page set and snapshot before commit. PostgreSQL serializes imports with a transaction advisory lock. An invalid batch rolls back; readiness stays false while startup retries every 10 seconds. Rows that fail deserialization or required-key checks leave only a tenant-scoped fingerprint and reason in a restricted table with no API. An incomplete contact pair or malformed `last_contact_at` quarantines only the contact. An invalid timestamp makes the profile undated: sticky safety flags still apply, without inventing an event or replacing a valid dated contact.
+- `metadata.json` supplies the supported version and page size. Validate a complete numbered page set and snapshot before commit. PostgreSQL serializes imports with a transaction advisory lock. An invalid file or manifest rolls back the batch; readiness stays false while startup retries every 10 seconds. Rows that fail deserialization or required-key checks go to the tenant's dead-letter table. An incomplete contact pair or malformed `last_contact_at` quarantines only the contact. An invalid timestamp makes the profile undated: sticky safety flags still apply, without inventing an event or replacing a valid dated contact.
 - `ICrosswalk` is a stub: tenant + source + exact `mbr_id`, with claims sharing the Quillon namespace. No Medicare or practice MRN mapping is inferred. Distinct source events use SHA-256 over typed JSON. Rebuild from retained events, taking each non-null field from the newest `last_contact_at` first, undated last, lowest ordinal hash on ties. An empty gap array clears gaps. Absence from a later file does not delete members.
 - Contact history is separate from demographics. Deduplicate by tenant, member, UTC instant at PostgreSQL microsecond precision, normalized channel (missing = `unknown`) and normalized outcome. Latest time wins. At that instant only channel and outcome vary, so both ingestion and API writes use the lowest SHA-256 of normalized `channel:outcome` as the tie-breaker. Startup corrects legacy fingerprints in-place without deleting events. Different channels are distinct. Suppression reasons come from the persisted profile and latest contact; original events retain the evidence.
 - Require active enrollment, explicit permission, usable phone, no latest `wrong_number` and at least one remaining BCS-E or EED gap. Deceased and opt-out are sticky across history; conflicting or unknown consent blocks outreach. A newer non-`wrong_number` outcome clears only the wrong-number exclusion. No messaging is sent.
@@ -117,7 +136,7 @@ dotnet test Tests
 dotnet test Tests --filter 'Category!=Postgres'
 ```
 
-The suite covers concurrent and reversed imports, file/API ties and legacy fingerprint repair, malformed timestamps, nulls, suppression, priority, quarantine, claim boundaries, tenant isolation, idle expiry, missing/short/duplicate keys, log privacy and a real API process restart.
+The suite covers concurrent and reversed imports, file/API ties and legacy fingerprint repair, malformed timestamps, nulls, suppression, priority, claim boundaries, tenant isolation, idle expiry, missing/short/duplicate keys, log privacy and a real API process restart. It also exercises metric counts, operator isolation, failed and concurrent corrections, sticky exclusions, no-op audit replay and rollback on audit failure. Run `dotnet test Tests --filter FullyQualifiedName~OperatorReplay` to exercise the HTTP repair flow with temporary malformed fixtures.
 
 ## Architecture note: 5M records per tenant
 
