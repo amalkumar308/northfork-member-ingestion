@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Npgsql;
 
 namespace Tests;
@@ -42,6 +43,44 @@ public sealed class TestDatabase : IAsyncLifetime
 public class PostgresTests(TestDatabase db) : IClassFixture<TestDatabase>
 {
     static readonly string Exports = Path.Combine(AppContext.BaseDirectory, "Exports");
+
+    [Fact]
+    public async Task MalformedContactTimeCannotEraseSafetyEvidenceOrReplaceAValidContact()
+    {
+        var dir = Directory.CreateTempSubdirectory();
+        try
+        {
+            foreach (var file in Directory.GetFiles(Exports, "*.json"))
+                File.Copy(file, Path.Combine(dir.FullName, Path.GetFileName(file)));
+            var store = db.Store;
+            await store.Import("malformed", dir.FullName);
+            var path = Path.Combine(dir.FullName, "members_page_1.json");
+            var page = JsonNode.Parse(await File.ReadAllTextAsync(path))!;
+            var row = page["data"]!.AsArray().First(x => x!["last_contact_at"] != null &&
+                x["enrollment_status"]!.GetValue<string>() == "active" &&
+                x["outreach_opt_out"]!.GetValue<string>() is "N" or "no" or "0")!;
+            var id = row["mbr_id"]!.GetValue<string>();
+            var before = Assert.Single(await store.Lookup("malformed", id)).Profile;
+            row["last_contact_at"] = "not-a-date";
+            row["last_contact_outcome"] = "wrong_number";
+            row["outreach_opt_out"] = "Y";
+            row["enrollment_status"] = "deceased";
+            await File.WriteAllTextAsync(path, page.ToJsonString());
+            await store.Import("malformed", dir.FullName);
+            await store.Import("malformed", dir.FullName);
+            var after = Assert.Single(await store.Lookup("malformed", id));
+            Assert.Contains("opted_out", after.Reasons);
+            Assert.Contains("deceased", after.Reasons);
+            Assert.Equal(before.LastContactAt, after.Profile.LastContactAt);
+            Assert.Equal(before.LastContactOutcome, after.Profile.LastContactOutcome);
+            Assert.Equal(new long[] { 112, 113, 90, 8, 1 }, await db.Counts("malformed"));
+        }
+        finally
+        {
+            foreach (var file in dir.GetFiles("*.json")) file.Delete();
+            dir.Delete();
+        }
+    }
 
     [Fact]
     public async Task ReplayAndConcurrentImportsKeepFixtureTotalsAndEligiblePopulation()

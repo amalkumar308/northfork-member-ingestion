@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Npgsql;
 using static Rules;
 
@@ -70,17 +71,28 @@ public sealed partial class Store(string connection, ICrosswalk crosswalk)
                         tenant, Key(tenant, claim.MbrId), claim.Code, claim.ServiceDate);
                 return;
             }
-            var m = row.Deserialize<Member>(Json);
+            var invalidTime = row.ValueKind == JsonValueKind.Object &&
+                row.TryGetProperty("last_contact_at", out var time) && time.ValueKind != JsonValueKind.Null &&
+                (time.ValueKind != JsonValueKind.String || !time.TryGetDateTimeOffset(out _));
+            Member? m;
+            if (invalidTime)
+            {
+                var undated = JsonObject.Create(row)!;
+                undated.Remove("last_contact_at");
+                undated.Remove("last_contact_outcome");
+                m = undated.Deserialize<Member>(Json);
+            }
+            else m = row.Deserialize<Member>(Json);
             if (m == null || string.IsNullOrWhiteSpace(m.MbrId)) throw new JsonException();
             var key = Key(tenant, m.MbrId);
             var fingerprint = Hash(m);
             await Execute(db, "INSERT INTO member_events VALUES ($1,$2,$3,$4::jsonb) ON CONFLICT DO NOTHING",
                 tenant, key, fingerprint, JsonSerializer.Serialize(m, Json));
             // A broken contact pair must not discard a valid opt-out or enrollment update.
-            if ((m.LastContactAt == null) != string.IsNullOrWhiteSpace(m.LastContactOutcome))
+            if (invalidTime || (m.LastContactAt == null) != string.IsNullOrWhiteSpace(m.LastContactOutcome))
                 await Execute(db, """
-                    INSERT INTO quarantine VALUES ($1,'contacts',$2,'incomplete_pair') ON CONFLICT DO NOTHING
-                    """, tenant, fingerprint);
+                    INSERT INTO quarantine VALUES ($1,'contacts',$2,$3) ON CONFLICT DO NOTHING
+                    """, tenant, Hash(row), invalidTime ? "invalid_timestamp" : "incomplete_pair");
             else if (m.LastContactAt is { } at)
                 await InsertContact(db, tenant, key, new(m.MbrId, at, m.LastContactOutcome!), fingerprint);
         }
