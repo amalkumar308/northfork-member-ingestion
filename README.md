@@ -1,6 +1,6 @@
 # Northfork member service
 
-[Live status](https://northfork-member-ingestion-production.up.railway.app/) | [Health](https://northfork-member-ingestion-production.up.railway.app/health) | [Readiness](https://northfork-member-ingestion-production.up.railway.app/ready)
+[Live status](https://northfork-member-ingestion-production.up.railway.app/) | [Swagger](https://northfork-member-ingestion-production.up.railway.app/swagger) | [Health](https://northfork-member-ingestion-production.up.railway.app/health) | [Readiness](https://northfork-member-ingestion-production.up.railway.app/ready)
 
 ASP.NET Core 10 + PostgreSQL 17. The app imports the seven **synthetic** Quillon exports in `Api/Exports` on startup. No upstream account, network fetch or manual seed command is needed. A fresh database yields **112 members, 90 contacts, 8 claims and 51 eligible members** across six managers. The status page is public; member data is not.
 
@@ -43,6 +43,16 @@ dotnet run --project Api
 ```
 
 **Hosted deployment:** build the root `Dockerfile`, provision persistent PostgreSQL and set `ConnectionStrings__Postgres` to an Npgsql connection string (not a URL). On Railway, with a service named `Postgres`, use `Host=${{Postgres.PGHOST}};Port=${{Postgres.PGPORT}};Database=${{Postgres.PGDATABASE}};Username=${{Postgres.PGUSER}};Password=${{Postgres.PGPASSWORD}}`. Set `AccessKeys__northfork` to a unique random secret of at least 32 characters. Use HTTPS. The app listens on all interfaces at `PORT` (default 8080). Use `/ready` as the deployment probe.
+
+## Interactive API documentation
+
+Open [local Swagger UI](http://127.0.0.1:8080/swagger) or follow **Swagger API docs** from the status page. The UI and `/swagger/v1/swagger.json` are public. The examples are invented, so a lookup can return 404 and a search can return `[]`. For matching results, use values from a synthetic export in the request body.
+
+1. Select **Authorize** and enter a private member or operator key under **AccessKey**, without `Bearer`. Authorize and close the dialog.
+2. Expand `POST /session`, select **Try it out**, then **Execute**. Copy only `token` from the response. In **Authorize**, log out of **AccessKey**.
+3. Paste the token under **MemberToken** for `/api` or **OperatorToken** for `/ops`, again without `Bearer`. Execute a read request. Writes are real: use a disposable local instance for outcomes and corrections.
+
+The UI uses bundled assets, disables external validation and does not persist authorization. Refresh to clear the page; server sessions still expire after 15 idle minutes or a restart. Keep responses, screenshots and generated curl commands private because they can contain data or credentials.
 
 ## Reviewer walkthrough
 

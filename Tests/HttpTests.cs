@@ -115,6 +115,72 @@ public class HttpTests(TestDatabase db) : IClassFixture<TestDatabase>
     }
 
     [Fact]
+    public async Task SwaggerDocumentsWireContractsAndEnforcesEachCredentialBoundary()
+    {
+        await RunServer(async client =>
+        {
+            Assert.Contains("href=\"/swagger\"", await client.GetStringAsync("/"));
+            using var ui = await client.GetAsync("/swagger");
+            ui.EnsureSuccessStatusCode();
+            Assert.True(ui.Headers.CacheControl?.NoStore);
+            Assert.Contains("default-src 'self'", ui.Headers.GetValues("Content-Security-Policy").Single());
+            Assert.Contains("swagger-ui-bundle.js", await ui.Content.ReadAsStringAsync());
+            var config = await client.GetStringAsync("/swagger/index.js");
+            Assert.Contains("\"persistAuthorization\":false", config);
+            Assert.Contains("\"validatorUrl\":\"none\"", config);
+            Assert.Contains("/swagger/v1/swagger.json", config);
+
+            var spec = await client.GetFromJsonAsync<JsonElement>("/swagger/v1/swagger.json");
+            Assert.False(spec.GetRawText().Contains(key) || spec.GetRawText().Contains(operatorKey));
+            var paths = spec.GetProperty("paths");
+            var components = spec.GetProperty("components");
+            var schemas = components.GetProperty("schemas");
+            Assert.Equal(12, paths.EnumerateObject().Count());
+            foreach (var path in paths.EnumerateObject())
+            {
+                var operation = path.Value.EnumerateObject().Single().Value;
+                var expected = path.Name switch
+                {
+                    "/session" => "AccessKey",
+                    "/api/lookup" or "/api/search" or "/api/worklist" or "/api/outcomes" => "MemberToken",
+                    "/ops/audit" or "/ops/dead-letters" or "/ops/dead-letters/replay" => "OperatorToken",
+                    "/" or "/health" or "/ready" or "/metrics" => null,
+                    _ => throw new InvalidOperationException("Unexpected OpenAPI path")
+                };
+                if (expected == null)
+                {
+                    Assert.False(operation.TryGetProperty("security", out _));
+                    continue;
+                }
+                var scheme = operation.GetProperty("security").EnumerateArray().Single().EnumerateObject().Single().Name;
+                Assert.Equal(expected, scheme);
+                Assert.Equal("bearer", components.GetProperty("securitySchemes").GetProperty(scheme).GetProperty("scheme").GetString());
+                Assert.True(operation.GetProperty("responses").TryGetProperty("401", out _));
+                using var denied = path.Name == "/ops/dead-letters" ? await client.GetAsync(path.Name) :
+                    await client.PostAsJsonAsync(path.Name, new { });
+                Assert.Equal(HttpStatusCode.Unauthorized, denied.StatusCode);
+            }
+
+            var lookup = paths.GetProperty("/api/lookup").GetProperty("post");
+            Assert.Equal("#/components/schemas/Golden", lookup.GetProperty("responses").GetProperty("200")
+                .GetProperty("content").GetProperty("application/json").GetProperty("schema").GetProperty("$ref").GetString());
+            Assert.True(schemas.GetProperty("Member").GetProperty("properties").TryGetProperty("last_contact_at", out _));
+            Assert.True(schemas.GetProperty("SessionResponse").GetProperty("properties").TryGetProperty("idle_minutes", out _));
+            var example = schemas.GetProperty("ManagerRequest").GetProperty("example");
+            await Login(client, key);
+            using var search = await client.PostAsJsonAsync("/api/search", example);
+            Assert.Equal(HttpStatusCode.OK, search.StatusCode);
+            using var wrongRole = await client.GetAsync("/ops/dead-letters");
+            Assert.Equal(HttpStatusCode.Unauthorized, wrongRole.StatusCode);
+            await Login(client, operatorKey);
+            using var tickets = await client.GetAsync("/ops/dead-letters");
+            Assert.Equal(HttpStatusCode.OK, tickets.StatusCode);
+            using var wrongToken = await client.PostAsJsonAsync("/api/search", example);
+            Assert.Equal(HttpStatusCode.Unauthorized, wrongToken.StatusCode);
+        });
+    }
+
+    [Fact]
     public async Task OperatorReplayIsTenantBoundAtomicAndDoesNotReopenOnStartup()
     {
         var dir = Directory.CreateTempSubdirectory();

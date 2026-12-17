@@ -11,6 +11,7 @@ builder.Services.ConfigureHttpJsonOptions(options =>
     options.SerializerOptions.UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow;
 });
 builder.Services.AddScoped<Caller>();
+builder.Services.AddApiDocs();
 var app = builder.Build();
 var log = app.Services.GetRequiredService<ILoggerFactory>().CreateLogger("Northfork");
 var connection = builder.Configuration.GetConnectionString("Postgres");
@@ -42,7 +43,11 @@ app.UseRouting();
 app.Use(async (context, next) =>
 {
     var start = Stopwatch.GetTimestamp();
-    context.Response.Headers.CacheControl = "no-store";
+    context.Response.OnStarting(() =>
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        return Task.CompletedTask;
+    });
     try
     {
         if (context.GetEndpoint()?.Metadata.GetMetadata<RequiresSession>() is { } auth)
@@ -69,6 +74,8 @@ app.Use(async (context, next) =>
         ?? "unmatched", context.Response.StatusCode);
 });
 
+app.UseApiDocs();
+
 static string Bearer(HttpRequest request)
 {
     var header = request.Headers.Authorization.ToString();
@@ -77,10 +84,13 @@ static string Bearer(HttpRequest request)
 
 app.MapPost("/session", (HttpRequest request) =>
     sessions.Start(builder.Configuration, Bearer(request)) is { } token
-        ? Results.Ok(new { token, idle_minutes = 15 }) : Results.Unauthorized());
+        ? Results.Ok(new SessionResponse(token, 15)) : Results.Unauthorized())
+    .WithTags("Session").WithSummary("Exchange a private member or operator key for a temporary token.")
+    .Produces<SessionResponse>().Produces(401);
 
-var ops = app.MapGroup("/ops").WithMetadata(new RequiresSession(true));
-ops.MapGet("/dead-letters", async (Caller caller) => Results.Ok(await store.Pending(caller.Tenant)));
+var ops = app.MapGroup("/ops").WithMetadata(new RequiresSession(true)).WithTags("Operator");
+ops.MapGet("/dead-letters", async (Caller caller) => Results.Ok(await store.Pending(caller.Tenant)))
+    .WithSummary("List pending ticket metadata without rejected payloads.").Produces<DeadLetter[]>();
 ops.MapPost("/dead-letters/replay", async (Caller caller, Correction body) =>
     await store.Replay(caller.Tenant, body) switch
     {
@@ -88,26 +98,31 @@ ops.MapPost("/dead-letters/replay", async (Caller caller, Correction body) =>
         ReplayResult.Missing => Results.NotFound(),
         ReplayResult.Unavailable => Results.Conflict(),
         _ => Results.UnprocessableEntity()
-    });
+    }).WithSummary("Replay a corrected ticket (writes data).")
+    .WithDescription("Use a local test database. Supply only the contact pair for contacts, or the complete corrected source row for members or claims. 404: missing or resolved; 409: unavailable original; 422: rejected correction.")
+    .Produces(204).Produces(404).Produces(409).Produces(422);
 ops.MapPost("/audit", async (Caller caller, LookupRequest body) =>
     string.IsNullOrWhiteSpace(body.MbrId) ? Results.BadRequest() :
-        Results.Ok(await store.Audit(caller.Tenant, body.MbrId)));
+        Results.Ok(await store.Audit(caller.Tenant, body.MbrId)))
+    .WithSummary("Read up to 100 latest merge and contact audit entries for a member.").Produces<AuditEntry[]>();
 
-var api = app.MapGroup("/api").WithMetadata(new RequiresSession(false));
+var api = app.MapGroup("/api").WithMetadata(new RequiresSession(false)).WithTags("Member");
 api.MapPost("/lookup", async (Caller caller, LookupRequest body) =>
 {
     if (string.IsNullOrWhiteSpace(body.MbrId)) return Results.BadRequest();
     var rows = await store.Lookup(caller.Tenant, body.MbrId);
     return rows.Count == 0 ? Results.NotFound() : Results.Ok(rows.Single());
-});
+}).WithSummary("Look up an exact ID, including closed and suppressed members.").Produces<Golden>().Produces(404);
 
 api.MapPost("/search", async (Caller caller, ManagerRequest body) =>
     string.IsNullOrWhiteSpace(body.CareManager) ? Results.BadRequest() :
-        Results.Ok(await store.Search(caller.Tenant, body.CareManager)));
+        Results.Ok(await store.Search(caller.Tenant, body.CareManager)))
+    .WithSummary("Find all assignments by exact care manager, ignoring case and surrounding spaces.").Produces<Golden[]>();
 
 api.MapPost("/worklist", async (Caller caller, ManagerRequest body) =>
     string.IsNullOrWhiteSpace(body.CareManager) ? Results.BadRequest() :
-        Results.Ok(Rules.Worklist(await store.Search(caller.Tenant, body.CareManager))));
+        Results.Ok(Rules.Worklist(await store.Search(caller.Tenant, body.CareManager))))
+    .WithSummary("List eligible assignments by risk, gap count, oldest contact and ID.").Produces<Golden[]>();
 
 api.MapPost("/outcomes", async (Caller caller, Contact body) =>
 {
@@ -116,15 +131,20 @@ api.MapPost("/outcomes", async (Caller caller, Contact body) =>
         Rules.Normalize(body.Channel) is not ("" or "unknown" or "phone"))
         return Results.BadRequest();
     return await store.Record(caller.Tenant, body) ? Results.NoContent() : Results.NotFound();
-});
+}).WithSummary("Persist a contact outcome (writes data).")
+    .WithDescription("Use a local test database. Supply an ISO timestamp with offset, not in the future. Repeating the same event returns 204 without another write.")
+    .Produces(204).Produces(404);
 
 app.MapGet("/", () => Results.Content("""
     <!doctype html><html lang="en"><meta charset="utf-8"><title>Northfork status</title>
     <main><h1>Northfork member service</h1><a href="/health">Health</a> &middot;
-    <a href="/ready">Readiness</a><p>Member access requires authentication.</p></main></html>
-    """, "text/html"));
-app.MapGet("/health", () => Results.Ok(new { status = "healthy" }));
-app.MapGet("/metrics", () => Results.Text(store.Metrics.Render(), "text/plain; version=0.0.4; charset=utf-8"));
+    <a href="/ready">Readiness</a> &middot; <a href="/swagger">Swagger API docs</a>
+    <p>Member access requires authentication.</p></main></html>
+    """, "text/html")).WithTags("Status").WithSummary("Open the service status page.").Produces<string>(200, "text/html");
+app.MapGet("/health", () => Results.Ok(new StatusResponse("healthy")))
+    .WithTags("Status").WithSummary("Check process liveness.").Produces<StatusResponse>();
+app.MapGet("/metrics", () => Results.Text(store.Metrics.Render(), "text/plain; version=0.0.4; charset=utf-8"))
+    .WithTags("Status").WithSummary("Read aggregate Prometheus counters.").Produces<string>(200, "text/plain");
 app.MapGet("/ready", async (CancellationToken ct) =>
 {
     try
@@ -134,18 +154,22 @@ app.MapGet("/ready", async (CancellationToken ct) =>
         await using var check = new NpgsqlCommand("SELECT 1", db);
         if (Volatile.Read(ref initialized) && Sessions.NorthforkConfigured(app.Configuration) &&
             await check.ExecuteScalarAsync(ct) is 1)
-            return Results.Ok(new { status = "ready", postgres = "connected" });
+            return Results.Ok(new ReadyResponse("ready", "connected"));
     }
     catch (Exception e)
     {
         log.LogWarning("Readiness failed: {ErrorType}", e.GetType().Name);
     }
-    return Results.Json(new { status = "unavailable" }, statusCode: 503);
-});
+    return Results.Json(new StatusResponse("unavailable"), statusCode: 503);
+}).WithTags("Status").WithSummary("Check import completion, access configuration and PostgreSQL.")
+    .Produces<ReadyResponse>().Produces<StatusResponse>(503);
 app.Run();
 
 record LookupRequest(string MbrId);
 record ManagerRequest(string CareManager);
+record SessionResponse(string Token, int IdleMinutes);
+record StatusResponse(string Status);
+record ReadyResponse(string Status, string Postgres);
 sealed record RequiresSession(bool Operator);
 sealed class Caller
 {
