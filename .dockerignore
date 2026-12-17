@@ -1,0 +1,5 @@
+**
+!Api/
+!Api/**
+Api/bin/
+Api/obj/
