@@ -32,6 +32,13 @@ public static class Rules
     public static DateTimeOffset Utc(DateTimeOffset time) =>
         new(time.UtcTicks - time.UtcTicks % 10, TimeSpan.Zero); // PostgreSQL stores microseconds.
 
+    public static IEnumerable<Golden> Worklist(IEnumerable<Golden> matches) =>
+        matches.Where(x => x.Reasons.Length == 0)
+            .OrderByDescending(x => x.Profile.RiskTier)
+            .ThenByDescending(x => x.Profile.OpenGaps!.Length)
+            .ThenBy(x => x.Profile.LastContactAt)
+            .ThenBy(x => x.Profile.MbrId, StringComparer.Ordinal);
+
     static bool? OptOut(string? raw) => Normalize(raw) switch
     {
         "y" or "yes" or "true" or "1" => true,

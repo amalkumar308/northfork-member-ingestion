@@ -1,12 +1,20 @@
 using Npgsql;
+using System.Text.Json.Serialization;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.WebHost.UseUrls($"http://0.0.0.0:{builder.Configuration["PORT"] ?? "8080"}");
 builder.Logging.ClearProviders().AddJsonConsole().AddFilter((category, _) => category == "Northfork");
+builder.Services.ConfigureHttpJsonOptions(options =>
+{
+    options.SerializerOptions.PropertyNamingPolicy = Rules.Json.PropertyNamingPolicy;
+    options.SerializerOptions.UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow;
+});
+builder.Services.AddScoped<Caller>();
 var app = builder.Build();
 var log = app.Services.GetRequiredService<ILoggerFactory>().CreateLogger("Northfork");
 var connection = builder.Configuration.GetConnectionString("Postgres");
 var store = new Store(connection ?? "", new SourceKeys());
+var sessions = new Sessions(TimeProvider.System);
 var initialized = false;
 app.Lifetime.ApplicationStarted.Register(() => _ = Initialize());
 
@@ -29,12 +37,24 @@ async Task Initialize()
     }
 }
 
+app.UseRouting();
 app.Use(async (context, next) =>
 {
     context.Response.Headers.CacheControl = "no-store";
     try
     {
-        await next();
+        if (context.GetEndpoint()?.Metadata.GetMetadata<RequiresSession>() != null)
+        {
+            var tenant = sessions.Authenticate(Bearer(context.Request));
+            if (tenant == null) context.Response.StatusCode = 401;
+            else if (!Volatile.Read(ref initialized)) context.Response.StatusCode = 503;
+            else
+            {
+                context.RequestServices.GetRequiredService<Caller>().Tenant = tenant;
+                await next();
+            }
+        }
+        else await next();
     }
     catch (Exception e)
     {
@@ -44,6 +64,41 @@ app.Use(async (context, next) =>
     }
     log.LogInformation("HTTP {Route} {Status}", (context.GetEndpoint() as RouteEndpoint)?.RoutePattern.RawText
         ?? "unmatched", context.Response.StatusCode);
+});
+
+static string Bearer(HttpRequest request)
+{
+    var header = request.Headers.Authorization.ToString();
+    return header.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) ? header[7..] : "";
+}
+
+app.MapPost("/session", (HttpRequest request) =>
+    sessions.Start(builder.Configuration, Bearer(request)) is { } token
+        ? Results.Ok(new { token, idle_minutes = 15 }) : Results.Unauthorized());
+
+var api = app.MapGroup("/api").WithMetadata(new RequiresSession());
+api.MapPost("/lookup", async (Caller caller, LookupRequest body) =>
+{
+    if (string.IsNullOrWhiteSpace(body.MbrId)) return Results.BadRequest();
+    var rows = await store.Lookup(caller.Tenant, body.MbrId);
+    return rows.Count == 0 ? Results.NotFound() : Results.Ok(rows.Single());
+});
+
+api.MapPost("/search", async (Caller caller, ManagerRequest body) =>
+    string.IsNullOrWhiteSpace(body.CareManager) ? Results.BadRequest() :
+        Results.Ok(await store.Search(caller.Tenant, body.CareManager)));
+
+api.MapPost("/worklist", async (Caller caller, ManagerRequest body) =>
+    string.IsNullOrWhiteSpace(body.CareManager) ? Results.BadRequest() :
+        Results.Ok(Rules.Worklist(await store.Search(caller.Tenant, body.CareManager))));
+
+api.MapPost("/outcomes", async (Caller caller, Contact body) =>
+{
+    if (string.IsNullOrWhiteSpace(body.MbrId) || body.At == default || body.At > DateTimeOffset.UtcNow ||
+        Rules.Normalize(body.Outcome) is not ("reached" or "voicemail" or "no_answer" or "wrong_number") ||
+        Rules.Normalize(body.Channel) is not ("" or "unknown" or "phone"))
+        return Results.BadRequest();
+    return await store.Record(caller.Tenant, body) ? Results.NoContent() : Results.NotFound();
 });
 
 app.MapGet("/", () => Results.Content("""
@@ -69,3 +124,11 @@ app.MapGet("/ready", async (CancellationToken ct) =>
     return Results.Json(new { status = "unavailable" }, statusCode: 503);
 });
 app.Run();
+
+record LookupRequest(string MbrId);
+record ManagerRequest(string CareManager);
+sealed class RequiresSession;
+sealed class Caller
+{
+    public string Tenant { get; set; } = null!;
+}
