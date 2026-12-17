@@ -29,6 +29,10 @@ public class HttpTests(TestDatabase db) : IClassFixture<TestDatabase>
             RedirectStandardError = true,
             UseShellExecute = false
         };
+        foreach (var name in start.Environment.Keys.Where(name =>
+            name.StartsWith("AccessKeys__", StringComparison.OrdinalIgnoreCase) ||
+            name.StartsWith("OperatorKeys__", StringComparison.OrdinalIgnoreCase)).ToArray())
+            start.Environment.Remove(name);
         start.Environment["ConnectionStrings__Postgres"] = db.Connection;
         start.Environment["AccessKeys__northfork"] = key;
         start.Environment["AccessKeys__other"] = otherKey;

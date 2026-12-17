@@ -4,6 +4,16 @@
 
 ASP.NET Core 10 + PostgreSQL 17. The app imports the seven **synthetic** Quillon exports in `Api/Exports` on startup. No upstream account, network fetch or manual seed command is needed. A fresh database yields **112 members, 90 contacts, 8 claims and 51 eligible members** across six managers. The status page is public; member data is not.
 
+## Verify locally in one command
+
+From the repo root with the .NET 10 SDK (or newer SDK with the .NET 10 ASP.NET Core runtime) and a local Docker engine running Linux containers:
+
+```powershell
+dotnet run --file verify.cs
+```
+
+Allow package restore and the `postgres:17-alpine` image download on first use. No Compose stack, hosted credentials or configured database is required. The script builds Release, starts a password-protected PostgreSQL container on an ephemeral loopback port with memory-backed storage, runs the entire test suite and removes only that container in `finally`. It exits nonzero on failure. The tests start local API processes to check tenant isolation, replay, merge order, suppression, priority, outcome persistence across restart, audit and dead-letter correction. No hosted requests are made by the tests.
+
 ## Run locally
 
 From the repository root with Docker Compose v2 and PowerShell:
