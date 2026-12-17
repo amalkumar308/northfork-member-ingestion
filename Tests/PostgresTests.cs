@@ -1,0 +1,127 @@
+using System.Text.Json;
+using Npgsql;
+
+namespace Tests;
+
+public sealed class TestDatabase : IAsyncLifetime
+{
+    readonly string schema = "test_" + Guid.NewGuid().ToString("N");
+    readonly string server = Environment.GetEnvironmentVariable("TEST_POSTGRES")
+        ?? throw new InvalidOperationException("Set TEST_POSTGRES to a disposable PostgreSQL database; see README.");
+    public string Connection => new NpgsqlConnectionStringBuilder(server) { SearchPath = schema, Pooling = false }.ToString();
+    public Store Store => new(Connection, new SourceKeys());
+
+    async Task Execute(string sql)
+    {
+        await using var db = new NpgsqlConnection(server);
+        await db.OpenAsync();
+        await using var cmd = new NpgsqlCommand(sql, db);
+        await cmd.ExecuteNonQueryAsync();
+    }
+
+    public Task InitializeAsync() => Execute($"CREATE SCHEMA {schema}");
+    public Task DisposeAsync() => Execute($"DROP SCHEMA {schema} CASCADE");
+
+    public async Task<long[]> Counts(string tenant)
+    {
+        await using var db = new NpgsqlConnection(Connection);
+        await db.OpenAsync();
+        await using var cmd = new NpgsqlCommand("""
+            SELECT ARRAY[(SELECT count(*) FROM members WHERE tenant_id=$1),
+                         (SELECT count(*) FROM member_events WHERE tenant_id=$1),
+                         (SELECT count(*) FROM contacts WHERE tenant_id=$1),
+                         (SELECT count(*) FROM claims WHERE tenant_id=$1),
+                         (SELECT count(*) FROM quarantine WHERE tenant_id=$1)]
+            """, db);
+        cmd.Parameters.Add(new NpgsqlParameter { Value = tenant });
+        return (long[])(await cmd.ExecuteScalarAsync())!;
+    }
+}
+
+[Trait("Category", "Postgres")]
+public class PostgresTests(TestDatabase db) : IClassFixture<TestDatabase>
+{
+    static readonly string Exports = Path.Combine(AppContext.BaseDirectory, "Exports");
+
+    [Fact]
+    public async Task ReplayAndConcurrentImportsKeepFixtureTotalsAndEligiblePopulation()
+    {
+        var store = db.Store;
+        await Task.WhenAll(store.Import("one", Exports), store.Import("one", Exports, reverse: true));
+        long[] expected = [112, 112, 90, 8, 0];
+        Assert.Equal(expected, await db.Counts("one"));
+        var managers = Directory.GetFiles(Exports, "members_page_*.json")
+            .SelectMany(path => JsonSerializer.Deserialize<JsonElement>(File.ReadAllText(path))
+                .GetProperty("data").EnumerateArray().Select(x => x.GetProperty("care_manager").GetString()!))
+            .Distinct().ToArray();
+        var all = new List<Golden>();
+        foreach (var manager in managers) all.AddRange(await store.Search("one", manager));
+        Assert.Equal(112, all.Select(x => x.Profile.MbrId).Distinct().Count());
+        Assert.Equal(51, Rules.Worklist(all).Count());
+        Assert.Equal(4, all.Count(x => x.Reasons.Contains("no_open_gap")));
+        var closed = all.First(x => x.Reasons.Contains("no_open_gap")).Profile;
+        Assert.Single(await store.Lookup("one", closed.MbrId));
+        Assert.Empty(await store.Lookup("empty", closed.MbrId));
+        Assert.Empty(await store.Search("empty", managers[0]));
+        var existing = all.First(x => x.Profile.LastContactAt != null).Profile;
+        var replay = new Contact(existing.MbrId, existing.LastContactAt!.Value, existing.LastContactOutcome!.ToUpperInvariant());
+        Assert.True(await store.Record("one", replay));
+        Assert.False(await store.Record("empty", replay));
+        Assert.Equal(expected, await db.Counts("one"));
+    }
+
+    [Fact]
+    public async Task ReversedConflictsAndClaimBoundariesAreIndependentOfArrival()
+    {
+        var dir = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            void Write(string file, object data) =>
+                File.WriteAllText(Path.Combine(dir, file), JsonSerializer.Serialize(data, Rules.Json));
+            Write("metadata.json", new { api_version = "v1", pagination = new { page_size = 2 } });
+            var older = new Member("same", null, null, null, null, null, "2125550100",
+                "old", 1, ["BCS-E"], DateTimeOffset.Parse("2026-11-01T00:00:00Z"), "no_answer", "yes", "deceased");
+            var newer = older with { CareManager = "new", Phone = null, OpenGaps = ["EED", "BCS-E"],
+                LastContactAt = older.LastContactAt!.Value.AddDays(1), LastContactOutcome = "reached",
+                OutreachOptOut = "no", EnrollmentStatus = "active" };
+            void Page(int page, params object[] data) => Write($"members_page_{page}.json",
+                new { page, total_pages = 2, page_size = 2, snapshot_date = Rules.Snapshot, data });
+            Page(1, older, new { invalid = true });
+            Page(2, newer);
+            Write("recent_claims.json", new { data = new[]
+            {
+                new Claim("same", "EED", Rules.Snapshot, Rules.AsOf),
+                new Claim("same", "EED", Rules.AsOf.AddDays(1), Rules.AsOf.AddDays(1)),
+                new Claim("same", "BCS-E", Rules.AsOf, Rules.AsOf),
+                new Claim("same", "AWV", Rules.Snapshot.AddDays(1), Rules.AsOf)
+            }});
+            var store = db.Store;
+            await store.Import("forward", dir);
+            await store.Import("backward", dir, reverse: true);
+            await store.Import("backward", dir);
+            Assert.Equal(new long[] { 1, 2, 2, 3, 1 }, await db.Counts("backward"));
+            var a = Assert.Single(await store.Lookup("forward", "same"));
+            var b = Assert.Single(await store.Lookup("backward", "same"));
+            Assert.Equal(Rules.Hash(a), Rules.Hash(b));
+            Assert.Equal("new", a.Profile.CareManager);
+            Assert.Equal(older.Phone, a.Profile.Phone);
+            Assert.Equal("reached", a.Profile.LastContactOutcome);
+            Assert.Equal(["EED"], a.Profile.OpenGaps!);
+            Assert.Contains("conflicting_consent", a.Reasons);
+            Assert.Contains("deceased", a.Reasons);
+            Assert.Empty(await store.Search("forward", "old"));
+            var write = new Contact("same", Rules.AsOf.ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc), "wrong_number");
+            await Task.WhenAll(store.Record("forward", write), store.Record("forward", write));
+            await db.Store.Import("forward", dir);
+            Assert.Equal(new long[] { 1, 2, 3, 3, 1 }, await db.Counts("forward"));
+            Assert.Contains("wrong_number", Assert.Single(await db.Store.Lookup("forward", "same")).Reasons);
+            Assert.DoesNotContain("wrong_number", Assert.Single(await db.Store.Lookup("backward", "same")).Reasons);
+        }
+        finally
+        {
+            foreach (var name in new[] { "metadata.json", "members_page_1.json", "members_page_2.json", "recent_claims.json" })
+                File.Delete(Path.Combine(dir, name));
+            Directory.Delete(dir);
+        }
+    }
+}
