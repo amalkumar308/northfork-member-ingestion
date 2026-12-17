@@ -6,6 +6,28 @@ builder.Logging.ClearProviders().AddJsonConsole().AddFilter((category, _) => cat
 var app = builder.Build();
 var log = app.Services.GetRequiredService<ILoggerFactory>().CreateLogger("Northfork");
 var connection = builder.Configuration.GetConnectionString("Postgres");
+var store = new Store(connection ?? "", new SourceKeys());
+var initialized = false;
+app.Lifetime.ApplicationStarted.Register(() => _ = Initialize());
+
+async Task Initialize()
+{
+    while (!app.Lifetime.ApplicationStopping.IsCancellationRequested)
+    {
+        try
+        {
+            await store.Import("northfork", Path.Combine(AppContext.BaseDirectory, "Exports"));
+            Volatile.Write(ref initialized, true);
+            log.LogInformation("Import committed");
+            return;
+        }
+        catch (Exception e)
+        {
+            log.LogError("Import failed: {ErrorType}", e.GetType().Name);
+            await Task.Delay(TimeSpan.FromSeconds(10), app.Lifetime.ApplicationStopping);
+        }
+    }
+}
 
 app.Use(async (context, next) =>
 {
@@ -37,7 +59,7 @@ app.MapGet("/ready", async (CancellationToken ct) =>
         await using var db = new NpgsqlConnection(connection);
         await db.OpenAsync(ct);
         await using var check = new NpgsqlCommand("SELECT 1", db);
-        if (await check.ExecuteScalarAsync(ct) is 1)
+        if (Volatile.Read(ref initialized) && await check.ExecuteScalarAsync(ct) is 1)
             return Results.Ok(new { status = "ready", postgres = "connected" });
     }
     catch (Exception e)
