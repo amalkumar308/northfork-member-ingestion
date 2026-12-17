@@ -47,13 +47,7 @@ public sealed partial class Store
         await using var exists = Command(db,
             "SELECT 1 FROM members WHERE tenant_id=$1 AND member_key=$2", tenant, key);
         if (await exists.ExecuteScalarAsync() is not 1) return false;
-        var normalized = contact with
-        {
-            At = Utc(contact.At), Outcome = Normalize(contact.Outcome),
-            Channel = Normalize(contact.Channel) is { Length: > 0 } c ? c : "unknown"
-        };
-        await Execute(db, "INSERT INTO contacts VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING",
-            tenant, key, normalized.At, normalized.Channel, normalized.Outcome, Hash(normalized));
+        await InsertContact(db, tenant, key, contact);
         return true;
     }
 }

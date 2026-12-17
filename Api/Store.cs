@@ -94,7 +94,7 @@ public sealed partial class Store(string connection, ICrosswalk crosswalk)
                     INSERT INTO quarantine VALUES ($1,'contacts',$2,$3) ON CONFLICT DO NOTHING
                     """, tenant, Hash(row), invalidTime ? "invalid_timestamp" : "incomplete_pair");
             else if (m.LastContactAt is { } at)
-                await InsertContact(db, tenant, key, new(m.MbrId, at, m.LastContactOutcome!), fingerprint);
+                await InsertContact(db, tenant, key, new(m.MbrId, at, m.LastContactOutcome!));
         }
         catch (JsonException)
         {
@@ -103,13 +103,12 @@ public sealed partial class Store(string connection, ICrosswalk crosswalk)
         }
     }
 
-    static Task<int> InsertContact(NpgsqlConnection db, string tenant, string key, Contact contact, string hash)
+    static Task<int> InsertContact(NpgsqlConnection db, string tenant, string key, Contact contact)
         => Execute(db, """
-            INSERT INTO contacts VALUES ($1,$2,$3,$4,$5,$6)
-            ON CONFLICT (tenant_id,member_key,event_time,channel,outcome)
-            DO UPDATE SET fingerprint=excluded.fingerprint WHERE excluded.fingerprint < contacts.fingerprint
+            INSERT INTO contacts VALUES ($1,$2,$3,$4,$5,contact_fingerprint($4,$5))
+            ON CONFLICT DO NOTHING
             """, tenant, key, Utc(contact.At), Normalize(contact.Channel) is { Length: > 0 } c ? c : "unknown",
-            Normalize(contact.Outcome), hash);
+            Normalize(contact.Outcome));
 
     static async Task Project(NpgsqlConnection db, string tenant)
     {

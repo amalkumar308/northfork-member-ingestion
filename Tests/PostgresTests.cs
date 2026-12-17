@@ -1,5 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Security.Cryptography;
+using System.Text;
 using Npgsql;
 
 namespace Tests;
@@ -43,6 +45,80 @@ public sealed class TestDatabase : IAsyncLifetime
 public class PostgresTests(TestDatabase db) : IClassFixture<TestDatabase>
 {
     static readonly string Exports = Path.Combine(AppContext.BaseDirectory, "Exports");
+
+    [Fact]
+    public async Task EqualTimeContactsConvergeAcrossSourcesAndRepairLegacyHashes()
+    {
+        var store = db.Store;
+        var page = JsonNode.Parse(File.ReadAllText(Path.Combine(Exports, "members_page_1.json")))!;
+        var row = page["data"]!.AsArray().First(x => x!["last_contact_at"] != null)!;
+        var original = row.Deserialize<Member>(Rules.Json)!;
+        var id = original.MbrId;
+        var outcome = original.LastContactOutcome!;
+        var alternate = outcome == "wrong_number" ? "reached" : "wrong_number";
+        var at = original.LastContactAt!.Value;
+        var duplicate = new Contact(id, at.ToOffset(TimeSpan.FromHours(2)), $" {outcome.ToUpperInvariant()} ", " UNKNOWN ");
+        var other = new Contact(id, at, alternate);
+        static string Digest(string value) =>
+            Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("unknown:" + value)));
+        var winner = new[] { outcome, alternate }.OrderBy(Digest, StringComparer.Ordinal).First();
+        var dir = Directory.CreateTempSubdirectory();
+        try
+        {
+            foreach (var file in Directory.GetFiles(Exports, "*.json"))
+                File.Copy(file, Path.Combine(dir.FullName, Path.GetFileName(file)));
+            row["last_contact_at"] = null;
+            row["last_contact_outcome"] = null;
+            File.WriteAllText(Path.Combine(dir.FullName, "members_page_1.json"), page.ToJsonString());
+            await store.Import("api_first", dir.FullName);
+            await store.Record("api_first", duplicate);
+            await store.Record("api_first", other);
+            await store.Import("api_first", Exports);
+            await store.Import("file_first", Exports);
+            await store.Record("file_first", other);
+            await store.Record("file_first", duplicate);
+
+            async Task Check(string tenant)
+            {
+                var result = Assert.Single(await store.Lookup(tenant, id));
+                Assert.Equal(winner, result.Profile.LastContactOutcome);
+                Assert.Equal(91, (await db.Counts(tenant))[2]);
+                await using var dbConn = new NpgsqlConnection(db.Connection);
+                await dbConn.OpenAsync();
+                await using var cmd = new NpgsqlCommand("""
+                    SELECT outcome, fingerprint FROM contacts WHERE tenant_id=$1 AND event_time=$2
+                    """, dbConn);
+                cmd.Parameters.Add(new NpgsqlParameter { Value = tenant });
+                cmd.Parameters.Add(new NpgsqlParameter { Value = at.UtcDateTime });
+                await using var reader = await cmd.ExecuteReaderAsync();
+                var count = 0;
+                while (await reader.ReadAsync())
+                {
+                    Assert.Equal(Digest(reader.GetString(0)), reader.GetString(1));
+                    count++;
+                }
+                Assert.Equal(2, count);
+            }
+            await Check("api_first");
+            await Check("file_first");
+            await using var dbConn = new NpgsqlConnection(db.Connection);
+            await dbConn.OpenAsync();
+            await using var legacy = new NpgsqlCommand("""
+                UPDATE contacts SET fingerprint=CASE WHEN outcome=$1 THEN 'FFFF' ELSE '0000' END
+                WHERE tenant_id='file_first' AND event_time=$2
+                """, dbConn);
+            legacy.Parameters.Add(new NpgsqlParameter { Value = winner });
+            legacy.Parameters.Add(new NpgsqlParameter { Value = at.UtcDateTime });
+            Assert.Equal(2, await legacy.ExecuteNonQueryAsync());
+            await db.Store.Import("file_first", Exports);
+            await Check("file_first");
+        }
+        finally
+        {
+            foreach (var file in dir.GetFiles("*.json")) file.Delete();
+            dir.Delete();
+        }
+    }
 
     [Fact]
     public async Task MalformedContactTimeCannotEraseSafetyEvidenceOrReplaceAValidContact()

@@ -23,6 +23,13 @@ CREATE TABLE IF NOT EXISTS contacts (
 );
 CREATE INDEX IF NOT EXISTS latest_contact ON contacts
     (tenant_id, member_key, event_time DESC, fingerprint);
+-- Within a tenant/member/instant, only channel and outcome distinguish events.
+CREATE OR REPLACE FUNCTION contact_fingerprint(channel text, outcome text)
+RETURNS text LANGUAGE SQL STRICT AS $$
+    SELECT upper(encode(sha256(convert_to(channel || ':' || outcome, 'UTF8')), 'hex'))
+$$;
+UPDATE contacts SET fingerprint = contact_fingerprint(channel, outcome)
+WHERE fingerprint IS DISTINCT FROM contact_fingerprint(channel, outcome);
 CREATE TABLE IF NOT EXISTS quarantine (
     tenant_id text NOT NULL,
     feed text NOT NULL,
