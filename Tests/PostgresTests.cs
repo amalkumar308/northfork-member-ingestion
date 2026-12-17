@@ -116,6 +116,19 @@ public class PostgresTests(TestDatabase db) : IClassFixture<TestDatabase>
             Assert.Equal(new long[] { 1, 2, 3, 3, 1 }, await db.Counts("forward"));
             Assert.Contains("wrong_number", Assert.Single(await db.Store.Lookup("forward", "same")).Reasons);
             Assert.DoesNotContain("wrong_number", Assert.Single(await db.Store.Lookup("backward", "same")).Reasons);
+
+            Page(1, newer, newer with
+            {
+                LastContactAt = newer.LastContactAt!.Value.AddDays(1), LastContactOutcome = null,
+                CareManager = "reassigned", OutreachOptOut = "Y"
+            });
+            Page(2, newer);
+            await store.Import("partial", dir);
+            var partial = Assert.Single(await store.Lookup("partial", "same"));
+            Assert.Equal("reassigned", partial.Profile.CareManager);
+            Assert.Contains("opted_out", partial.Reasons);
+            Assert.Equal(newer.LastContactAt, partial.Profile.LastContactAt);
+            Assert.Equal(new long[] { 1, 2, 1, 3, 1 }, await db.Counts("partial"));
         }
         finally
         {

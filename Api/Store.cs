@@ -71,14 +71,18 @@ public sealed partial class Store(string connection, ICrosswalk crosswalk)
                 return;
             }
             var m = row.Deserialize<Member>(Json);
-            if (m == null || string.IsNullOrWhiteSpace(m.MbrId) ||
-                (m.LastContactAt == null) != string.IsNullOrWhiteSpace(m.LastContactOutcome))
-                throw new JsonException();
+            if (m == null || string.IsNullOrWhiteSpace(m.MbrId)) throw new JsonException();
             var key = Key(tenant, m.MbrId);
+            var fingerprint = Hash(m);
             await Execute(db, "INSERT INTO member_events VALUES ($1,$2,$3,$4::jsonb) ON CONFLICT DO NOTHING",
-                tenant, key, Hash(m), JsonSerializer.Serialize(m, Json));
-            if (m.LastContactAt is { } at)
-                await InsertContact(db, tenant, key, new(m.MbrId, at, m.LastContactOutcome!), Hash(m));
+                tenant, key, fingerprint, JsonSerializer.Serialize(m, Json));
+            // A broken contact pair must not discard a valid opt-out or enrollment update.
+            if ((m.LastContactAt == null) != string.IsNullOrWhiteSpace(m.LastContactOutcome))
+                await Execute(db, """
+                    INSERT INTO quarantine VALUES ($1,'contacts',$2,'incomplete_pair') ON CONFLICT DO NOTHING
+                    """, tenant, fingerprint);
+            else if (m.LastContactAt is { } at)
+                await InsertContact(db, tenant, key, new(m.MbrId, at, m.LastContactOutcome!), fingerprint);
         }
         catch (JsonException)
         {
