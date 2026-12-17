@@ -12,6 +12,8 @@ public class HttpTests(TestDatabase db) : IClassFixture<TestDatabase>
 {
     readonly string key = Guid.NewGuid().ToString("N");
     readonly string otherKey = Guid.NewGuid().ToString("N");
+    readonly string operatorKey = Guid.NewGuid().ToString("N");
+    readonly string otherOperator = Guid.NewGuid().ToString("N");
 
     async Task<string> RunServer(Func<HttpClient, Task> check, string? invalidKeyCase = null)
     {
@@ -29,6 +31,8 @@ public class HttpTests(TestDatabase db) : IClassFixture<TestDatabase>
         start.Environment["ConnectionStrings__Postgres"] = db.Connection;
         start.Environment["AccessKeys__northfork"] = key;
         start.Environment["AccessKeys__other"] = otherKey;
+        start.Environment["OperatorKeys__northfork"] = operatorKey;
+        start.Environment["OperatorKeys__other"] = otherOperator;
         if (invalidKeyCase == "missing") start.Environment.Remove("AccessKeys__northfork");
         if (invalidKeyCase == "short") start.Environment["AccessKeys__northfork"] = key[..31];
         if (invalidKeyCase == "duplicate") start.Environment["AccessKeys__duplicate"] = key;
@@ -158,6 +162,22 @@ public class HttpTests(TestDatabase db) : IClassFixture<TestDatabase>
             Assert.Contains("wrong_number", member.Reasons);
             using var list = await client.PostAsJsonAsync("/api/worklist", manager);
             Assert.DoesNotContain((await list.Content.ReadFromJsonAsync<Golden[]>(Rules.Json))!, x => x.Profile.MbrId == id);
+            using var restricted = await client.PostAsJsonAsync("/ops/audit", new { mbr_id = id });
+            Assert.Equal(HttpStatusCode.Unauthorized, restricted.StatusCode);
+            await Login(client, otherOperator);
+            using var hidden = await client.PostAsJsonAsync("/ops/audit", new { mbr_id = id });
+            Assert.Empty((await hidden.Content.ReadFromJsonAsync<AuditEntry[]>(Rules.Json))!);
+            await Login(client, operatorKey);
+            using var history = await client.PostAsJsonAsync("/ops/audit", new { mbr_id = id });
+            var entries = (await history.Content.ReadFromJsonAsync<AuditEntry[]>(Rules.Json))!;
+            var written = Assert.Single(entries, e => e.Source == "api");
+            Assert.Equal("contact_written", written.Decision);
+            Assert.Equal("wrong_number", written.Details.GetProperty("outcome").GetString());
+            Assert.Equal(Rules.Utc(at), written.Details.GetProperty("at").GetDateTimeOffset());
+            var merge = Assert.Single(entries, e => e.Decision == "merge_changed");
+            Assert.Equal("import", merge.Source);
+            Assert.Equal(1, merge.Details.GetProperty("candidates").GetInt32());
+            Assert.DoesNotContain(entries, e => e.Source == "migration");
             client.DefaultRequestHeaders.Authorization = null;
             var metrics = await client.GetStringAsync("/metrics");
             Assert.Contains("northfork_import_success_total 1\n", metrics);
@@ -169,7 +189,7 @@ public class HttpTests(TestDatabase db) : IClassFixture<TestDatabase>
         });
         Assert.Equal(91, (await db.Counts("northfork"))[2]);
         Assert.Contains("/api/outcomes", logs);
-        foreach (var field in new[] { id, name, manager.care_manager, key, token, "wrong_number", "open_gaps" })
+        foreach (var field in new[] { id, name, manager.care_manager, key, token, operatorKey, "wrong_number", "open_gaps" })
             Assert.False(logs.Contains(field, StringComparison.Ordinal));
     }
 }

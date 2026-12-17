@@ -47,3 +47,28 @@ CREATE TABLE IF NOT EXISTS members (
     PRIMARY KEY (tenant_id, member_key)
 );
 CREATE INDEX IF NOT EXISTS manager_members ON members (tenant_id, manager);
+CREATE TABLE IF NOT EXISTS history (
+    seq bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    tenant_id text NOT NULL,
+    member_key text NOT NULL,
+    recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    source text NOT NULL,
+    decision text NOT NULL,
+    details jsonb NOT NULL
+);
+CREATE INDEX IF NOT EXISTS member_history ON history (tenant_id, member_key, seq DESC);
+REVOKE ALL ON history FROM PUBLIC;
+
+-- Never infer the original writer or commit time of pre-audit data.
+INSERT INTO history (tenant_id, member_key, source, decision, details)
+SELECT m.tenant_id, m.member_key, 'migration', 'profile_baseline',
+       jsonb_build_object('reasons', m.reasons, 'open_gaps', m.profile->'open_gaps')
+FROM members m WHERE NOT EXISTS (
+    SELECT 1 FROM history h WHERE h.tenant_id=m.tenant_id AND h.member_key=m.member_key
+    AND h.decision IN ('profile_baseline','merge_changed'));
+INSERT INTO history (tenant_id, member_key, source, decision, details)
+SELECT c.tenant_id, c.member_key, 'migration', 'contact_baseline',
+       jsonb_build_object('at', c.event_time, 'channel', c.channel, 'outcome', c.outcome)
+FROM contacts c WHERE NOT EXISTS (
+    SELECT 1 FROM history h WHERE h.tenant_id=c.tenant_id AND h.member_key=c.member_key
+    AND h.decision IN ('contact_baseline','contact_written'));

@@ -45,9 +45,9 @@ app.Use(async (context, next) =>
     context.Response.Headers.CacheControl = "no-store";
     try
     {
-        if (context.GetEndpoint()?.Metadata.GetMetadata<RequiresSession>() != null)
+        if (context.GetEndpoint()?.Metadata.GetMetadata<RequiresSession>() is { } auth)
         {
-            var tenant = sessions.Authenticate(Bearer(context.Request));
+            var tenant = sessions.Authenticate(Bearer(context.Request), auth.Operator);
             if (tenant == null) context.Response.StatusCode = 401;
             else if (!Volatile.Read(ref initialized)) context.Response.StatusCode = 503;
             else
@@ -79,7 +79,12 @@ app.MapPost("/session", (HttpRequest request) =>
     sessions.Start(builder.Configuration, Bearer(request)) is { } token
         ? Results.Ok(new { token, idle_minutes = 15 }) : Results.Unauthorized());
 
-var api = app.MapGroup("/api").WithMetadata(new RequiresSession());
+var ops = app.MapGroup("/ops").WithMetadata(new RequiresSession(true));
+ops.MapPost("/audit", async (Caller caller, LookupRequest body) =>
+    string.IsNullOrWhiteSpace(body.MbrId) ? Results.BadRequest() :
+        Results.Ok(await store.Audit(caller.Tenant, body.MbrId)));
+
+var api = app.MapGroup("/api").WithMetadata(new RequiresSession(false));
 api.MapPost("/lookup", async (Caller caller, LookupRequest body) =>
 {
     if (string.IsNullOrWhiteSpace(body.MbrId)) return Results.BadRequest();
@@ -132,7 +137,7 @@ app.Run();
 
 record LookupRequest(string MbrId);
 record ManagerRequest(string CareManager);
-sealed class RequiresSession;
+sealed record RequiresSession(bool Operator);
 sealed class Caller
 {
     public string Tenant { get; set; } = null!;

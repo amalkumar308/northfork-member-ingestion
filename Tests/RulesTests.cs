@@ -109,5 +109,8 @@ public class RulesTests
         Assert.Null(sessions.Authenticate(token));
         config["AccessKeys:other"] = secret;
         Assert.Null(sessions.Start(config, secret));
+        config["AccessKeys:other"] = null;
+        config["OperatorKeys:tenant"] = secret;
+        Assert.Null(sessions.Start(config, secret));
     }
 }

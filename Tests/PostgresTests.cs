@@ -231,6 +231,12 @@ public class PostgresTests(TestDatabase db) : IClassFixture<TestDatabase>
             Assert.Equal(["EED"], a.Profile.OpenGaps!);
             Assert.Contains("conflicting_consent", a.Reasons);
             Assert.Contains("deceased", a.Reasons);
+            var audit = await store.Audit("backward", "same");
+            var merged = Assert.Single(audit, x => x.Decision == "merge_changed");
+            Assert.Equal(2, merged.Details.GetProperty("candidates").GetInt32());
+            Assert.Equal(Rules.Hash(newer), merged.Details.GetProperty("winner").GetString());
+            Assert.Equal("BCS-E", merged.Details.GetProperty("matched_claims")[0].GetString());
+            Assert.Equal(2, audit.Count(x => x.Decision == "contact_written"));
             Assert.Empty(await store.Search("forward", "old"));
             var write = new Contact("same", Rules.AsOf.ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc), "wrong_number");
             await Task.WhenAll(store.Record("forward", write), store.Record("forward", write));

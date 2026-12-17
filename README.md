@@ -73,6 +73,19 @@ Invalid JSON or unsupported fields return 400. Missing or expired credentials re
 
 Metrics reset on process restart. Import success/failure counts startup batch attempts; duplicate and rejected row counters count observations only in committed batches. A full unchanged replay counts 120 duplicates (112 member events + 8 claims), not another 90 embedded contacts. An invalid contact counts as a rejection even when the profile is retained. HTTP counters include completed requests, 5xx errors and cumulative duration in seconds. Divide the change in duration by the change in request count for mean latency. Scrapes include prior requests, not themselves.
 
+## Restricted operations
+
+Set `OperatorKeys__northfork` to a **different** random key (same format as `AccessKeys__northfork`). It is optional; without it, operator access is disabled. A key reused across roles or tenants cannot authenticate. Operator and member tokens are not interchangeable. Both use `POST /session`, 15 idle minutes and server-side tenant binding. Use HTTPS for hosted requests. Keep outputs private; audit details can contain sensitive information.
+
+```powershell
+# Local .NET: set $env:OperatorKeys__northfork before starting the server.
+$operator = Invoke-RestMethod -Method Post -Uri "$base/session" -Headers @{Authorization="Bearer $env:OperatorKeys__northfork"}
+$headers = @{Authorization="Bearer $($operator.token)"}
+$history = Invoke-RestMethod -Method Post -Uri "$base/ops/audit" -Headers $headers -ContentType 'application/json' -Body (@{mbr_id=$sample.mbr_id} | ConvertTo-Json)
+```
+
+`POST /ops/audit` returns up to 100 newest entries for one member, or `[]`. Each new contact logs source, write time, event time, channel and outcome in the same SQL statement. Each changed profile or new input affecting a known member logs a merge decision in the import transaction: winning event hash/time, candidate count, matched claims, remaining gaps and profile exclusions. `merge_unchanged` means a new input did not change the projection. Exact replay adds no entries. On upgrade, existing profiles and contacts get `migration` baselines with observation time, not invented historical authors or write times. Provenance identifies the path, not an individual.
+
 ## Merge and outreach decisions
 
 - `metadata.json` supplies the supported version and page size. Validate a complete numbered page set and snapshot before commit. PostgreSQL serializes imports with a transaction advisory lock. An invalid batch rolls back; readiness stays false while startup retries every 10 seconds. Rows that fail deserialization or required-key checks leave only a tenant-scoped fingerprint and reason in a restricted table with no API. An incomplete contact pair or malformed `last_contact_at` quarantines only the contact. An invalid timestamp makes the profile undated: sticky safety flags still apply, without inventing an event or replacing a valid dated contact.
@@ -116,4 +129,4 @@ Partition PostgreSQL by tenant and member hash. Index tenant/member lookup and m
 
 ## Cut list
 
-No live connector, full identity resolution, clinical code sets, consent reversal workflow, outbound messaging, scheduling, worklist UI, metrics dashboard, full audit timeline, distributed sessions, external identity provider, database role separation or scale benchmark. This is a synthetic-data prototype, not a production PHI environment.
+No live connector, full identity resolution, clinical code sets, consent reversal workflow, outbound messaging, scheduling, worklist UI, metrics dashboard, tamper-proof audit archive, distributed sessions, external identity provider, database role separation or scale benchmark. This is a synthetic-data prototype, not a production PHI environment.

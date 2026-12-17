@@ -46,9 +46,14 @@ public static class Rules
         _ => null
     };
 
-    public static Golden Merge(IEnumerable<Member> events, IEnumerable<string> closed)
+    public static Member[] Ranked(IEnumerable<Member> events) =>
+        events.OrderByDescending(x => x.LastContactAt).ThenBy(x => Hash(x), StringComparer.Ordinal).ToArray();
+
+    public static Golden Merge(IEnumerable<Member> events, IEnumerable<string> closed) =>
+        MergeRanked(Ranked(events), closed);
+
+    public static Golden MergeRanked(Member[] rows, IEnumerable<string> closed)
     {
-        var rows = events.OrderByDescending(x => x.LastContactAt).ThenBy(x => Hash(x), StringComparer.Ordinal).ToArray();
         var consent = rows.Select(x => OptOut(x.OutreachOptOut)).ToHashSet();
         var deceased = rows.Any(x => Normalize(x.EnrollmentStatus) == "deceased");
         var reasons = new List<string>();

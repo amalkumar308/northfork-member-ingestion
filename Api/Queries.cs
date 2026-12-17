@@ -2,8 +2,26 @@ using System.Text.Json;
 using Npgsql;
 using static Rules;
 
+public record AuditEntry(DateTime RecordedAt, string Source, string Decision, JsonElement Details);
+
 public sealed partial class Store
 {
+    public async Task<List<AuditEntry>> Audit(string tenant, string id)
+    {
+        await using var db = new NpgsqlConnection(connection);
+        await db.OpenAsync();
+        await using var cmd = Command(db, """
+            SELECT recorded_at,source,decision,details FROM history
+            WHERE tenant_id=$1 AND member_key=$2 ORDER BY seq DESC LIMIT 100
+            """, tenant, Key(tenant, id));
+        await using var reader = await cmd.ExecuteReaderAsync();
+        var entries = new List<AuditEntry>();
+        while (await reader.ReadAsync())
+            entries.Add(new(reader.GetDateTime(0), reader.GetString(1),
+                reader.GetString(2), JsonSerializer.Deserialize<JsonElement>(reader.GetString(3))));
+        return entries;
+    }
+
     public Task<List<Golden>> Lookup(string tenant, string id) =>
         Read(tenant, "m.member_key=$2", Key(tenant, id));
 
@@ -47,7 +65,7 @@ public sealed partial class Store
         await using var exists = Command(db,
             "SELECT 1 FROM members WHERE tenant_id=$1 AND member_key=$2", tenant, key);
         if (await exists.ExecuteScalarAsync() is not 1) return false;
-        await InsertContact(db, tenant, key, contact);
+        await InsertContact(db, tenant, key, contact, "api");
         return true;
     }
 }

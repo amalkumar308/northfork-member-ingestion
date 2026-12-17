@@ -38,9 +38,10 @@ public sealed partial class Store(string connection, ICrosswalk crosswalk)
     async Task<(int Duplicates, int Rejected)> ImportBatch(string tenant, string directory, bool reverse)
     {
         int duplicates = 0, rejected = 0;
+        var changes = new HashSet<string>();
         async Task Process(NpgsqlConnection db, JsonElement row, string feed)
         {
-            var result = await InsertRow(db, tenant, row, feed);
+            var result = await InsertRow(db, tenant, row, feed, changes, "import");
             if (result == RowResult.Duplicate) duplicates++;
             if (result == RowResult.Rejected) rejected++;
         }
@@ -75,12 +76,13 @@ public sealed partial class Store(string connection, ICrosswalk crosswalk)
         }
         foreach (var row in Read("recent_claims.json").GetProperty("data").EnumerateArray())
             await Process(db, row, "claims");
-        await Project(db, tenant);
+        await Project(db, tenant, changes, "import");
         await tx.CommitAsync();
         return (duplicates, rejected);
     }
 
-    async Task<RowResult> InsertRow(NpgsqlConnection db, string tenant, JsonElement row, string feed)
+    async Task<RowResult> InsertRow(NpgsqlConnection db, string tenant, JsonElement row, string feed,
+        HashSet<string> changes, string source)
     {
         try
         {
@@ -91,8 +93,10 @@ public sealed partial class Store(string connection, ICrosswalk crosswalk)
                     string.IsNullOrWhiteSpace(claim.Code) || claim.ServiceDate == default ||
                     claim.ReceivedDate < claim.ServiceDate) throw new JsonException();
                 if (claim.ReceivedDate > AsOf) return RowResult.OutsideWindow;
+                var claimKey = Key(tenant, claim.MbrId);
                 var count = await Execute(db, "INSERT INTO claims VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING",
-                    tenant, Key(tenant, claim.MbrId), claim.Code, claim.ServiceDate);
+                    tenant, claimKey, claim.Code, claim.ServiceDate);
+                if (count > 0) changes.Add(claimKey);
                 return count == 0 ? RowResult.Duplicate : RowResult.Added;
             }
             var invalidTime = row.ValueKind == JsonValueKind.Object &&
@@ -112,6 +116,7 @@ public sealed partial class Store(string connection, ICrosswalk crosswalk)
             var fingerprint = Hash(m);
             var inserted = await Execute(db, "INSERT INTO member_events VALUES ($1,$2,$3,$4::jsonb) ON CONFLICT DO NOTHING",
                 tenant, key, fingerprint, JsonSerializer.Serialize(m, Json));
+            if (inserted > 0) changes.Add(key);
             // A broken contact pair must not discard a valid opt-out or enrollment update.
             if (invalidTime || (m.LastContactAt == null) != string.IsNullOrWhiteSpace(m.LastContactOutcome))
             {
@@ -121,7 +126,7 @@ public sealed partial class Store(string connection, ICrosswalk crosswalk)
                 return RowResult.Rejected;
             }
             else if (m.LastContactAt is { } at)
-                await InsertContact(db, tenant, key, new(m.MbrId, at, m.LastContactOutcome!));
+                await InsertContact(db, tenant, key, new(m.MbrId, at, m.LastContactOutcome!), source);
             return inserted == 0 ? RowResult.Duplicate : RowResult.Added;
         }
         catch (JsonException)
@@ -132,14 +137,20 @@ public sealed partial class Store(string connection, ICrosswalk crosswalk)
         }
     }
 
-    static Task<int> InsertContact(NpgsqlConnection db, string tenant, string key, Contact contact)
+    static Task<int> InsertContact(NpgsqlConnection db, string tenant, string key, Contact contact, string source)
         => Execute(db, """
-            INSERT INTO contacts VALUES ($1,$2,$3,$4,$5,contact_fingerprint($4,$5))
-            ON CONFLICT DO NOTHING
+            WITH added AS (
+                INSERT INTO contacts VALUES ($1,$2,$3,$4,$5,contact_fingerprint($4,$5))
+                ON CONFLICT DO NOTHING RETURNING *
+            )
+            INSERT INTO history (tenant_id,member_key,source,decision,details)
+            SELECT tenant_id,member_key,$6,'contact_written',
+                jsonb_build_object('at',event_time,'channel',channel,'outcome',outcome)
+            FROM added
             """, tenant, key, Utc(contact.At), Normalize(contact.Channel) is { Length: > 0 } c ? c : "unknown",
-            Normalize(contact.Outcome));
+            Normalize(contact.Outcome), source);
 
-    static async Task Project(NpgsqlConnection db, string tenant)
+    static async Task Project(NpgsqlConnection db, string tenant, HashSet<string> changes, string source)
     {
         var events = new List<(string Key, Member Row)>();
         await using (var cmd = Command(db, "SELECT member_key,payload FROM member_events WHERE tenant_id=$1", tenant))
@@ -155,8 +166,9 @@ public sealed partial class Store(string connection, ICrosswalk crosswalk)
         var closures = closed.ToLookup(x => x.Key, x => x.Code);
         foreach (var group in events.GroupBy(x => x.Key, x => x.Row))
         {
-            var golden = Merge(group, closures[group.Key]);
-            await Execute(db, """
+            var ranked = Ranked(group);
+            var golden = MergeRanked(ranked, closures[group.Key]);
+            var changed = await Execute(db, """
                 INSERT INTO members VALUES ($1,$2,$3,$4::jsonb,$5)
                 ON CONFLICT (tenant_id,member_key) DO UPDATE SET
                     manager=excluded.manager, profile=excluded.profile, reasons=excluded.reasons
@@ -164,6 +176,21 @@ public sealed partial class Store(string connection, ICrosswalk crosswalk)
                     IS DISTINCT FROM (excluded.manager,excluded.profile,excluded.reasons)
                 """, tenant, group.Key, Normalize(golden.Profile.CareManager),
                 JsonSerializer.Serialize(golden.Profile, Json), golden.Reasons);
+            if (changed > 0 || changes.Contains(group.Key))
+            {
+                var details = new
+                {
+                    winner = Hash(ranked[0]), ranked[0].LastContactAt, candidates = ranked.Length,
+                    golden.Reasons, golden.Profile.OpenGaps,
+                    matchedClaims = (ranked.Select(x => x.OpenGaps).FirstOrDefault(x => x != null) ?? [])
+                        .Intersect(closures[group.Key]).Where(x => x is "EED" or "BCS-E").Order(StringComparer.Ordinal)
+                };
+                await Execute(db, """
+                    INSERT INTO history (tenant_id,member_key,source,decision,details)
+                    VALUES ($1,$2,$3,$4,$5::jsonb)
+                    """, tenant, group.Key, source, changed > 0 ? "merge_changed" : "merge_unchanged",
+                    JsonSerializer.Serialize(details, Json));
+            }
         }
     }
 }
