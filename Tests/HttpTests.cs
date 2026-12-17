@@ -13,7 +13,7 @@ public class HttpTests(TestDatabase db) : IClassFixture<TestDatabase>
     readonly string key = Guid.NewGuid().ToString("N");
     readonly string otherKey = Guid.NewGuid().ToString("N");
 
-    async Task<string> RunServer(Func<HttpClient, Task> check)
+    async Task<string> RunServer(Func<HttpClient, Task> check, string? invalidKeyCase = null)
     {
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
@@ -29,6 +29,9 @@ public class HttpTests(TestDatabase db) : IClassFixture<TestDatabase>
         start.Environment["ConnectionStrings__Postgres"] = db.Connection;
         start.Environment["AccessKeys__northfork"] = key;
         start.Environment["AccessKeys__other"] = otherKey;
+        if (invalidKeyCase == "missing") start.Environment.Remove("AccessKeys__northfork");
+        if (invalidKeyCase == "short") start.Environment["AccessKeys__northfork"] = key[..31];
+        if (invalidKeyCase == "duplicate") start.Environment["AccessKeys__duplicate"] = key;
         start.Environment["PORT"] = port.ToString();
         using var process = Process.Start(start)!;
         var stdout = process.StandardOutput.ReadToEndAsync();
@@ -41,7 +44,7 @@ public class HttpTests(TestDatabase db) : IClassFixture<TestDatabase>
             {
                 try
                 {
-                    using var ready = await client.GetAsync("/ready", timeout.Token);
+                    using var ready = await client.GetAsync(invalidKeyCase == null ? "/ready" : "/health", timeout.Token);
                     if (ready.IsSuccessStatusCode) break;
                 }
                 catch (HttpRequestException e) when (e.InnerException is SocketException { SocketErrorCode: SocketError.ConnectionRefused })
@@ -60,6 +63,35 @@ public class HttpTests(TestDatabase db) : IClassFixture<TestDatabase>
             await process.WaitForExitAsync();
         }
         return await stdout + await stderr;
+    }
+
+    [Theory]
+    [InlineData("missing")]
+    [InlineData("short")]
+    [InlineData("duplicate")]
+    public async Task ReadinessRequiresUsableNorthforkKeyAfterImport(string scenario)
+    {
+        var logs = await RunServer(async client =>
+        {
+            await Login(client, otherKey);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            while (true)
+            {
+                using var search = await client.PostAsJsonAsync("/api/search", new { care_manager = "test" }, timeout.Token);
+                if (search.StatusCode == HttpStatusCode.OK) break;
+                Assert.Equal(HttpStatusCode.ServiceUnavailable, search.StatusCode);
+                await Task.Delay(100, timeout.Token);
+            }
+            client.DefaultRequestHeaders.Authorization = null;
+            using var ready = await client.GetAsync("/ready");
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, ready.StatusCode);
+            Assert.Equal("{\"status\":\"unavailable\"}", await ready.Content.ReadAsStringAsync());
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer",
+                scenario == "short" ? key[..31] : key);
+            using var denied = await client.PostAsync("/session", null);
+            Assert.Equal(HttpStatusCode.Unauthorized, denied.StatusCode);
+        }, scenario);
+        Assert.False(logs.Contains(key[..31], StringComparison.Ordinal));
     }
 
     static async Task<string> Login(HttpClient client, string key)

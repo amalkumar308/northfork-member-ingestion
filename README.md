@@ -18,7 +18,7 @@ Invoke-RestMethod "$base/health"
 Invoke-RestMethod "$base/ready"
 ```
 
-Wait for `/ready` to return 200 before sending requests. `docker compose restart api` replays the files. `docker compose down` keeps the database volume. Do not regenerate the password for an existing volume. The Compose ports bind to loopback only.
+Wait for `/ready` to return 200 before sending requests. `docker compose restart api` replays the files. `docker compose down` keeps the database volume. Do not regenerate the password for an existing volume. The Compose ports bind to loopback only. If `/health` is 200 but `/ready` stays 503, check the PostgreSQL connection, import logs and `AccessKeys__northfork`. Keys must be unique across tenants and contain at least 32 printable ASCII characters without whitespace. Use a randomly generated value. After changing environment variables, recreate the API container (`docker compose up -d --force-recreate api`) or redeploy the hosted service.
 
 Alternatively, with the .NET 10 SDK, start only PostgreSQL and run the app directly:
 
@@ -61,7 +61,7 @@ $updated = Query-Northfork lookup @{mbr_id=$event.mbr_id}
 
 | Route | Contract |
 | --- | --- |
-| `GET /`, `/health`, `/ready` | Status links, liveness, and readiness (committed import plus `SELECT 1`, otherwise 503). |
+| `GET /`, `/health`, `/ready` | Status links, liveness, and readiness (committed import, usable unique Northfork key and `SELECT 1`, otherwise generic 503). |
 | `POST /session` | Bearer access key, no body. Returns `token` and `idle_minutes`. Use **the token**, not the key, as Bearer on `/api` calls. |
 | `POST /api/lookup` | JSON `mbr_id` (exact). Returns `profile` and exclusion `reasons`, including closed or suppressed members; 404 if absent. |
 | `POST /api/search` | JSON `care_manager` (trimmed, case-insensitive exact match). All assigned records, including exclusions. |
@@ -101,7 +101,7 @@ dotnet test Tests
 dotnet test Tests --filter 'Category!=Postgres'
 ```
 
-The suite covers concurrent and reversed imports, ties, nulls, suppression, priority, quarantine, claim boundaries, tenant isolation, idle expiry, log privacy and a real API process restart.
+The suite covers concurrent and reversed imports, file/API ties and legacy fingerprint repair, malformed timestamps, nulls, suppression, priority, quarantine, claim boundaries, tenant isolation, idle expiry, missing/short/duplicate keys, log privacy and a real API process restart.
 
 ## Architecture note: 5M records per tenant
 

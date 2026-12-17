@@ -114,7 +114,8 @@ app.MapGet("/ready", async (CancellationToken ct) =>
         await using var db = new NpgsqlConnection(connection);
         await db.OpenAsync(ct);
         await using var check = new NpgsqlCommand("SELECT 1", db);
-        if (Volatile.Read(ref initialized) && await check.ExecuteScalarAsync(ct) is 1)
+        if (Volatile.Read(ref initialized) && Sessions.NorthforkConfigured(app.Configuration) &&
+            await check.ExecuteScalarAsync(ct) is 1)
             return Results.Ok(new { status = "ready", postgres = "connected" });
     }
     catch (Exception e)
